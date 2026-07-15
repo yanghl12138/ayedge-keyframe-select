@@ -1,14 +1,19 @@
 ## Causal Keyframe Policies
 
 `keyframe.policy_cli` generates one `aye-edge-video-v1` decision row per source
-frame from a frozen frame-manifest JSONL. It preserves the source identifiers
-and records `input_file_name`, `input_source_path`, and `input_fps` as
-diagnostics alongside the required decision schema fields.
+frame from a frozen frame-manifest JSONL. It reads the accepted converter rows
+directly (`id`, `frame_index`, optional `frame_rate`) when `--dataset` and
+`--split` are supplied, or already-normalized V1 rows without those flags. The
+decision manifest SHA256 is always computed from the source manifest file. It
+preserves source identifiers and records `input_file_name`,
+`input_source_path`, and `input_fps` as diagnostics alongside the required
+decision schema fields.
 
 ```bash
 uv run python -m keyframe.policy_cli \
   --manifest /path/to/frames.jsonl \
   --image-root /path/to/images \
+  --dataset imagenet_vid --split val \
   --output outputs/static_ssim_0.6.jsonl \
   --policy ssim --value 0.6
 ```

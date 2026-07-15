@@ -1,24 +1,27 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 import polars as pl
 
 from generate_keyframe_list import write_selected_frame_lists
-from keyframe.input_adapter import FrameMetadata, FramePacket, ManifestAdapter
+from keyframe.input_adapter import FrameMetadata, FramePacket, ManifestAdapter, sha256_file
 from keyframe.policy_cli import main as policy_cli_main
-from keyframe.policy_runner import PolicySpec, run_policy
+from keyframe.policy_runner import PolicySpec, iter_policy_rows, run_policy
 
 
 MANIFEST_SHA256 = "a" * 64
 
 
-def packet(video_id: str, frame_index: int, value: int) -> FramePacket:
+def packet(video_id: str, frame_index: int, value: int, image_id: int | None = None) -> FramePacket:
+    resolved_image_id = image_id if image_id is not None else 100000 + sum(map(ord, video_id)) * 100 + frame_index
     return FramePacket(
         frame=np.full((32, 32, 3), value, dtype=np.uint8),
         metadata=FrameMetadata(
@@ -26,7 +29,7 @@ def packet(video_id: str, frame_index: int, value: int) -> FramePacket:
             split="val",
             video_id=video_id,
             frame_id=f"{frame_index:06d}",
-            image_id=1000 + frame_index,
+            image_id=resolved_image_id,
             frame_index=frame_index,
             timestamp_ms=frame_index * 1000.0 / 30.0,
             fps=30.0,
@@ -82,7 +85,19 @@ class PolicyRunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "contiguous"):
             run_policy([packet("video_a", 1, 0)], PolicySpec("all_frames"))
 
-    def test_manifest_cli_preserves_identifiers_and_paths(self) -> None:
+    def test_video_blocks_and_image_ids_are_validated_without_lexical_ordering(self) -> None:
+        numeric_transition = [packet("9", 0, 0, 9), packet("9", 1, 20, 10), packet("10", 0, 0, 11)]
+        self.assertEqual(len(run_policy(numeric_transition, PolicySpec("all_frames"))), 3)
+        with self.assertRaisesRegex(ValueError, "contiguous block"):
+            run_policy(numeric_transition + [packet("9", 2, 40, 12)], PolicySpec("all_frames"))
+        duplicate_id = FramePacket(
+            frame=packet("other", 0, 0, 11).frame,
+            metadata=replace(packet("other", 0, 0, 11).metadata, image_id=9),
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate image_id"):
+            run_policy([packet("9", 0, 0, 9), duplicate_id], PolicySpec("all_frames"))
+
+    def test_normalized_v1_manifest_remains_supported(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             image_root = root / "images"
@@ -111,7 +126,7 @@ class PolicyRunnerTest(unittest.TestCase):
                         "timestamp_ms": index * 1000.0 / 30.0,
                         "annotation_count": 0,
                         "category_protocol": "vid_30_class",
-                        "manifest_sha256": MANIFEST_SHA256,
+                        "manifest_sha256": "obsolete-row-hash",
                     }
                 )
             manifest_path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
@@ -137,7 +152,60 @@ class PolicyRunnerTest(unittest.TestCase):
             self.assertEqual(rows[0]["input_fps"], 30.0)
             self.assertEqual(rows[0]["input_source_path"], str(image_root / "video_a/000000.jpg"))
             self.assertEqual([row["selected"] for row in rows], [True, True, False])
+            self.assertEqual(rows[0]["manifest_sha256"], sha256_file(manifest_path))
             self.assertEqual(list(ManifestAdapter(manifest_path, image_root).iter_packets())[0].metadata.video_id, "video_a")
+
+    def test_converter_vid_and_ua_rows_are_streamed_and_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            image_root = root / "images"
+            vid_manifest = root / "vid.jsonl"
+            ua_manifest = root / "ua.jsonl"
+            vid_rows = [
+                {"id": 90, "file_name": "val/seq9/000000.JPEG", "width": 32, "height": 32, "video_id": 9, "frame_id": 0, "frame_index": 0, "sequence_name": "seq9"},
+                {"id": 91, "file_name": "val/seq9/000001.JPEG", "width": 32, "height": 32, "video_id": 9, "frame_id": 1, "frame_index": 1, "sequence_name": "seq9"},
+                {"id": 100, "file_name": "val/seq10/000000.JPEG", "width": 32, "height": 32, "video_id": 10, "frame_id": 0, "frame_index": 0, "sequence_name": "seq10"},
+            ]
+            ua_rows = [
+                {"id": 201, "file_name": "MVI_20032/img00001.jpg", "width": 32, "height": 32, "video_id": 9, "frame_id": 1, "frame_index": 0, "sequence_name": "MVI_20032", "frame_rate": 25},
+                {"id": 202, "file_name": "MVI_20032/img00002.jpg", "width": 32, "height": 32, "video_id": 10, "frame_id": 1, "frame_index": 0, "sequence_name": "MVI_20033", "frame_rate": 25},
+            ]
+            for index, row in enumerate(vid_rows + ua_rows):
+                path = image_root / row["file_name"]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self.assertTrue(cv2.imwrite(str(path), np.full((32, 32, 3), index * 20, dtype=np.uint8)))
+            vid_manifest.write_text("".join(json.dumps(row) + "\n" for row in vid_rows), encoding="utf-8")
+            ua_manifest.write_text("".join(json.dumps(row) + "\n" for row in ua_rows), encoding="utf-8")
+
+            with patch.object(Path, "read_text", side_effect=AssertionError("adapter must stream, not read_text")):
+                vid_adapter = ManifestAdapter(vid_manifest, image_root, dataset="imagenet_vid", split="val")
+                vid_packets = list(vid_adapter.iter_packets())
+            ua_adapter = ManifestAdapter(ua_manifest, image_root, dataset="ua_detrac", split="dev_val")
+            ua_packets = list(ua_adapter.iter_packets())
+
+            self.assertEqual([item.metadata.image_id for item in vid_packets], [90, 91, 100])
+            self.assertEqual([item.metadata.video_id for item in vid_packets], ["9", "9", "10"])
+            self.assertEqual(vid_packets[1].metadata.frame_id, "1")
+            self.assertEqual(vid_packets[1].metadata.fps, 30.0)
+            self.assertAlmostEqual(vid_packets[1].metadata.timestamp_ms, 1000.0 / 30.0)
+            self.assertTrue(all(item.metadata.manifest_sha256 == sha256_file(vid_manifest) for item in vid_packets))
+            self.assertEqual([item.metadata.fps for item in ua_packets], [25.0, 25.0])
+            self.assertEqual(ua_packets[0].metadata.frame_id, "1")
+            self.assertAlmostEqual(ua_packets[1].metadata.timestamp_ms, 0.0)
+            self.assertEqual(len(list(iter_policy_rows(iter(vid_packets), PolicySpec("all_frames")))), 3)
+            converter_output = root / "converter-decisions.jsonl"
+            policy_cli_main(
+                [
+                    "--manifest", str(ua_manifest), "--image-root", str(image_root),
+                    "--dataset", "ua_detrac", "--split", "dev_val", "--output", str(converter_output),
+                    "--policy", "all_frames",
+                ]
+            )
+            converter_rows = [json.loads(line) for line in converter_output.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["image_id"] for row in converter_rows], [201, 202])
+            self.assertTrue(all(row["manifest_sha256"] == sha256_file(ua_manifest) for row in converter_rows))
+            with self.assertRaisesRegex(ValueError, "explicit dataset and split"):
+                list(ManifestAdapter(vid_manifest, image_root).iter_packets())
 
     def test_legacy_list_generator_reads_its_diffpeak_input(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

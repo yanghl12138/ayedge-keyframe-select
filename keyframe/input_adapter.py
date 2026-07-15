@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Iterator, TypedDict
 
@@ -32,37 +34,67 @@ class FrameMetadata:
     manifest_sha256: str
 
     @classmethod
-    def from_manifest(cls, row: dict[str, Any], source_path: Path) -> "FrameMetadata":
+    def from_manifest(
+        cls,
+        row: dict[str, Any],
+        source_path: Path,
+        *,
+        manifest_sha256: str,
+        dataset: str | None,
+        split: str | None,
+    ) -> "FrameMetadata":
+        normalized = "schema_version" in row
         required = (
-            "schema_version",
-            "dataset",
-            "split",
-            "video_id",
-            "frame_id",
-            "image_id",
-            "frame_index",
-            "timestamp_ms",
-            "fps",
-            "file_name",
-            "manifest_sha256",
+            (
+                "schema_version",
+                "dataset",
+                "split",
+                "video_id",
+                "frame_id",
+                "image_id",
+                "frame_index",
+                "timestamp_ms",
+                "fps",
+                "file_name",
+            )
+            if normalized
+            else ("id", "video_id", "frame_id", "frame_index", "file_name")
         )
         missing = [name for name in required if name not in row]
         if missing:
             raise ValueError(f"frame manifest row is missing required fields: {missing}")
-        if row["schema_version"] != "aye-edge-video-v1":
+        if normalized and row["schema_version"] != "aye-edge-video-v1":
             raise ValueError("frame manifest schema_version must be aye-edge-video-v1")
+        if not normalized and (dataset is None or split is None):
+            raise ValueError("converter manifests require explicit dataset and split")
+        row_dataset = str(row["dataset"]) if normalized else dataset
+        row_split = str(row["split"]) if normalized else split
+        if dataset is not None and row_dataset != dataset:
+            raise ValueError(f"manifest dataset {row_dataset!r} does not match requested dataset {dataset!r}")
+        if split is not None and row_split != split:
+            raise ValueError(f"manifest split {row_split!r} does not match requested split {split!r}")
+        raw_image_id = row["image_id"] if normalized else row["id"]
+        if not isinstance(raw_image_id, int) or isinstance(raw_image_id, bool):
+            raise ValueError("frame manifest image id must be an integer")
+        raw_frame_index = row["frame_index"]
+        if not isinstance(raw_frame_index, int) or isinstance(raw_frame_index, bool) or raw_frame_index < 0:
+            raise ValueError("frame manifest frame_index must be a non-negative integer")
+        fps = float(row["fps"] if normalized else row.get("frame_rate", 30.0))
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("frame manifest fps/frame_rate must be finite and positive")
+        frame_index = raw_frame_index
         return cls(
-            dataset=str(row["dataset"]),
-            split=str(row["split"]),
+            dataset=str(row_dataset),
+            split=str(row_split),
             video_id=str(row["video_id"]),
             frame_id=str(row["frame_id"]),
-            image_id=int(row["image_id"]),
-            frame_index=int(row["frame_index"]),
-            timestamp_ms=float(row["timestamp_ms"]),
-            fps=float(row["fps"]),
+            image_id=raw_image_id,
+            frame_index=frame_index,
+            timestamp_ms=float(row["timestamp_ms"] if normalized else 1000.0 * frame_index / fps),
+            fps=fps,
             file_name=str(row["file_name"]),
             source_path=str(source_path),
-            manifest_sha256=str(row["manifest_sha256"]),
+            manifest_sha256=manifest_sha256,
         )
 
 
@@ -188,26 +220,54 @@ class ImageAdapter(InputAdapter):
             )
 
 
-class ManifestAdapter:
-    """Decode images listed by an `aye-edge-video-v1` frame manifest."""
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    def __init__(self, manifest_path: Path, image_root: Path):
+
+class ManifestAdapter:
+    """Stream converter or normalized V1 images with C0-compatible metadata."""
+
+    def __init__(
+        self,
+        manifest_path: Path,
+        image_root: Path,
+        *,
+        dataset: str | None = None,
+        split: str | None = None,
+    ):
         self.manifest_path = manifest_path
         self.image_root = image_root
+        self.dataset = dataset
+        self.split = split
+        self.manifest_sha256 = sha256_file(manifest_path)
 
     def iter_packets(self) -> Iterator[FramePacket]:
-        for line_number, raw_line in enumerate(self.manifest_path.read_text().splitlines(), start=1):
-            if not raw_line.strip():
-                continue
-            try:
-                row = json.loads(raw_line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"invalid JSON on manifest line {line_number}") from exc
-            file_name = row.get("file_name")
-            if not isinstance(file_name, str):
-                raise ValueError(f"manifest line {line_number} has no string file_name")
-            source_path = self.image_root / file_name
-            frame = cv2.imread(str(source_path))
-            if frame is None:
-                raise ValueError(f"cannot read manifest image on line {line_number}: {source_path}")
-            yield FramePacket(frame=frame, metadata=FrameMetadata.from_manifest(row, source_path))
+        with self.manifest_path.open(encoding="utf-8") as handle:
+            for line_number, raw_line in enumerate(handle, start=1):
+                if not raw_line.strip():
+                    raise ValueError(f"blank JSONL record on manifest line {line_number}")
+                try:
+                    row = json.loads(raw_line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"invalid JSON on manifest line {line_number}") from exc
+                if not isinstance(row, dict):
+                    raise ValueError(f"manifest line {line_number} must be a JSON object")
+                file_name = row.get("file_name")
+                if not isinstance(file_name, str):
+                    raise ValueError(f"manifest line {line_number} has no string file_name")
+                source_path = self.image_root / file_name
+                frame = cv2.imread(str(source_path))
+                if frame is None:
+                    raise ValueError(f"cannot read manifest image on line {line_number}: {source_path}")
+                metadata = FrameMetadata.from_manifest(
+                    row,
+                    source_path,
+                    manifest_sha256=self.manifest_sha256,
+                    dataset=self.dataset,
+                    split=self.split,
+                )
+                yield FramePacket(frame=frame, metadata=metadata)

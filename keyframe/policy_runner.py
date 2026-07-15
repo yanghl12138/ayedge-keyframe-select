@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, Iterable, Iterator, Literal
 
 import cv2
 import numpy as np
@@ -84,11 +84,6 @@ def _ssim_score(reference_frame: np.ndarray, current_frame: np.ndarray) -> float
     return score
 
 
-def _source_order(packet: FramePacket) -> tuple[str, str, str, int]:
-    metadata = packet.metadata
-    return (metadata.dataset, metadata.split, metadata.video_id, metadata.frame_index)
-
-
 def _validate_packet(packet: FramePacket) -> None:
     metadata = packet.metadata
     if metadata.frame_index < 0:
@@ -99,13 +94,13 @@ def _validate_packet(packet: FramePacket) -> None:
         raise ValueError(f"empty decoded frame for {metadata.video_id}:{metadata.frame_id}")
 
 
-def run_policy(
+def iter_policy_rows(
     packets: Iterable[FramePacket],
     spec: PolicySpec,
     *,
     run_id: str | None = None,
     seed: int = SEED,
-) -> list[dict[str, Any]]:
+) -> Iterator[dict[str, Any]]:
     """Run a policy causally, emitting one normalized row for each source frame.
 
     An empty iterable represents an empty video collection and intentionally
@@ -114,27 +109,36 @@ def run_policy(
     reference state silently.
     """
     config_sha256 = build_config_sha256(spec, seed)
-    rows: list[dict[str, Any]] = []
-    last_order: tuple[str, str, str, int] | None = None
-    expected_frame_index: dict[tuple[str, str, str], int] = {}
-    references: dict[tuple[str, str, str], np.ndarray] = {}
+    current_video_key: tuple[str, str, str] | None = None
+    expected_frame_index = 0
+    closed_video_keys: set[tuple[str, str, str]] = set()
+    selected_reference: np.ndarray | None = None
+    seen_image_ids: set[int] = set()
     manifest_sha256: str | None = None
 
     for packet in packets:
         _validate_packet(packet)
         metadata = packet.metadata
-        order = _source_order(packet)
-        video_key = order[:3]
-        if last_order is not None and order <= last_order:
-            raise ValueError("frame packets must be strictly ordered by dataset, split, video_id, frame_index")
-        last_order = order
-        expected = expected_frame_index.setdefault(video_key, 0)
-        if metadata.frame_index != expected:
+        video_key = (metadata.dataset, metadata.split, metadata.video_id)
+        if not isinstance(metadata.image_id, int) or isinstance(metadata.image_id, bool):
+            raise ValueError(f"image_id must be an integer for {metadata.video_id}:{metadata.frame_id}")
+        if metadata.image_id in seen_image_ids:
+            raise ValueError(f"duplicate image_id {metadata.image_id}")
+        seen_image_ids.add(metadata.image_id)
+        if video_key != current_video_key:
+            if video_key in closed_video_keys:
+                raise ValueError(f"video_id {metadata.video_id!r} is not one contiguous block")
+            if current_video_key is not None:
+                closed_video_keys.add(current_video_key)
+            current_video_key = video_key
+            expected_frame_index = 0
+            selected_reference = None
+        if metadata.frame_index != expected_frame_index:
             raise ValueError(
-                f"{video_key} must start at frame_index 0 and be contiguous; expected {expected}, "
+                f"{video_key} must start at frame_index 0 and be contiguous; expected {expected_frame_index}, "
                 f"received {metadata.frame_index}"
             )
-        expected_frame_index[video_key] = expected + 1
+        expected_frame_index += 1
         if manifest_sha256 is None:
             manifest_sha256 = metadata.manifest_sha256
         elif metadata.manifest_sha256 != manifest_sha256:
@@ -144,7 +148,7 @@ def run_policy(
         if metadata.frame_index == 0:
             selected = True
             reason = "first_frame"
-            references[video_key] = packet.frame
+            selected_reference = packet.frame
         elif spec.family == "all_frames":
             selected = True
             reason = "all_frames"
@@ -153,7 +157,9 @@ def run_policy(
             selected = metadata.frame_index % interval == 0
             reason = "interval" if selected else "interval_skip"
         else:
-            reference = references[video_key]
+            if selected_reference is None:
+                raise AssertionError("contiguous video validation must establish a selected reference")
+            reference = selected_reference
             score = _ssim_score(reference, packet.frame) if spec.family == "ssim" else diffpeak_score(reference, packet.frame)
             if spec.family == "ssim":
                 selected = score < float(spec.value)
@@ -162,35 +168,43 @@ def run_policy(
                 selected = score >= float(spec.value)
                 reason = "difference_at_or_above_threshold" if selected else "difference_below_threshold"
             if selected:
-                references[video_key] = packet.frame
+                selected_reference = packet.frame
 
         resolved_run_id = run_id or f"{spec.policy_id}-{metadata.manifest_sha256[:12]}-{config_sha256[:12]}"
-        rows.append(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "run_id": resolved_run_id,
-                "dataset": metadata.dataset,
-                "split": metadata.split,
-                "video_id": metadata.video_id,
-                "frame_id": metadata.frame_id,
-                "image_id": metadata.image_id,
-                "frame_index": metadata.frame_index,
-                "timestamp_ms": metadata.timestamp_ms,
-                "policy_id": spec.policy_id,
-                "policy_family": spec.family,
-                "policy_value": spec.value,
-                "score": score,
-                "selected": selected,
-                "reason": reason,
-                "manifest_sha256": metadata.manifest_sha256,
-                "config_sha256": config_sha256,
-                "seed": seed,
-                "input_file_name": metadata.file_name,
-                "input_source_path": metadata.source_path,
-                "input_fps": metadata.fps,
-            }
-        )
-    return rows
+        yield {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": resolved_run_id,
+            "dataset": metadata.dataset,
+            "split": metadata.split,
+            "video_id": metadata.video_id,
+            "frame_id": metadata.frame_id,
+            "image_id": metadata.image_id,
+            "frame_index": metadata.frame_index,
+            "timestamp_ms": metadata.timestamp_ms,
+            "policy_id": spec.policy_id,
+            "policy_family": spec.family,
+            "policy_value": spec.value,
+            "score": score,
+            "selected": selected,
+            "reason": reason,
+            "manifest_sha256": metadata.manifest_sha256,
+            "config_sha256": config_sha256,
+            "seed": seed,
+            "input_file_name": metadata.file_name,
+            "input_source_path": metadata.source_path,
+            "input_fps": metadata.fps,
+        }
+
+
+def run_policy(
+    packets: Iterable[FramePacket],
+    spec: PolicySpec,
+    *,
+    run_id: str | None = None,
+    seed: int = SEED,
+) -> list[dict[str, Any]]:
+    """Materialize policy rows for small tests and legacy callers."""
+    return list(iter_policy_rows(packets, spec, run_id=run_id, seed=seed))
 
 
 def write_jsonl(rows: Iterable[dict[str, Any]], output_path: Path) -> None:
