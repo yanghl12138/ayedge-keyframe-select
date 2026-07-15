@@ -1,66 +1,40 @@
-from .abc import KeyFrameDetector
-from pathlib import Path
-import polars as pl
+from __future__ import annotations
+
 import cv2
 import numpy as np
-import peakutils
+import polars as pl
+
+from .abc import KeyFrameDetector
 from .input_adapter import InputAdapter
 
-def scale(img, xScale, yScale):
-    res = cv2.resize(img, None, fx=xScale, fy=yScale, interpolation=cv2.INTER_AREA)
-    return res
 
-def convert_frame_to_grayscale(frame):
-    grayframe = None
-    gray = None
-    if frame is not None:
-        cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = scale(gray, 1, 1)
-        grayframe = scale(gray, 1, 1)
-        gray = cv2.GaussianBlur(gray, (9, 9), 0.0)
-    return grayframe, gray
+def diffpeak_score(reference_frame: np.ndarray, current_frame: np.ndarray) -> float:
+    """Causal normalized pixel-change score used for Reducto-style DiffPeak."""
+    reference_gray = cv2.cvtColor(reference_frame, cv2.COLOR_BGR2GRAY)
+    current_gray = cv2.cvtColor(current_frame, cv2.COLOR_BGR2GRAY)
+    return float(cv2.absdiff(reference_gray, current_gray).mean() / 255.0)
 
 
 class KeyFrameDiffPeak(KeyFrameDetector):
-    def __init__(self, input_adapter: InputAdapter, threshold = 0.3):
-        assert 0.0 <= threshold <= 1.0, "threshold must be between 0 and 1"
+    """Legacy dataframe adapter for the causal Reducto-style DiffPeak policy."""
+
+    def __init__(self, input_adapter: InputAdapter, threshold: float = 0.3):
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("threshold must be between 0 and 1")
         super().__init__(input_adapter)
         self.threshold = threshold
-    
-    def find_keyframes(self) -> pl.DataFrame:
-        lastFrame = None
-        lstdiffMag = []
-        
-        # while True:
-        #     ret, frame = self.cap.read()
-        #     if not ret:
-        #         break
-        #     _, blur_gray = convert_frame_to_grayscale(frame)
-        #     if lastFrame is None:
-        #         lastFrame = blur_gray
-            
-        #     diff = cv2.subtract(blur_gray, lastFrame)
-        #     diffMag = cv2.countNonZero(diff)
-        #     lstdiffMag.append(diffMag)
-        for frame in self.input_adapter:
-            _, blur_gray = convert_frame_to_grayscale(frame)
-            if lastFrame is None:
-                lastFrame = blur_gray
 
-            diff = cv2.subtract(blur_gray, lastFrame)
-            diffMag = cv2.countNonZero(diff)
-            lstdiffMag.append(diffMag)
-        
-        y = np.array(lstdiffMag)
-        base = peakutils.baseline(y, 2)
-        indices = peakutils.indexes(y-base, self.threshold, min_dist=1)
-        keyframe = [False] * len(lstdiffMag)
-        keyframe[0] = True
-        for i in indices:
-            keyframe[i] = True
-        return pl.DataFrame({
-            "idx": range(len(lstdiffMag)),
-            "score": lstdiffMag,
-            "keyframe": keyframe
-        })
+    def find_keyframes(self) -> pl.DataFrame:
+        last_selected_frame: np.ndarray | None = None
+        rows: list[dict[str, int | float | bool]] = []
+        for idx, frame in enumerate(self.input_adapter):
+            if last_selected_frame is None:
+                rows.append({"frame_id": idx, "score": 0.0, "keyframe": True})
+                last_selected_frame = frame
+                continue
+            score = diffpeak_score(last_selected_frame, frame)
+            selected = score >= self.threshold
+            rows.append({"frame_id": idx, "score": score, "keyframe": selected})
+            if selected:
+                last_selected_frame = frame
+        return pl.DataFrame(rows, schema={"frame_id": pl.Int64, "score": pl.Float64, "keyframe": pl.Boolean})

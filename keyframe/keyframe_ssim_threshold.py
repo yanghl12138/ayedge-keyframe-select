@@ -6,19 +6,21 @@ from .input_adapter import InputAdapter
 
 class KeyFrameSSIMThreshold(KeyFrameDetector):
     """Keyframe selector using SSIM threshold."""
-    def __init__(self, input_adapter: InputAdapter, threshold: float, frame2frame: bool = True):
+    def __init__(self, input_adapter: InputAdapter, threshold: float, frame2frame: bool = False):
         """
         Create KeyFrameSSIMThreshold object.
 
         Args:
             video_path (Path): video path
             threshold (float): ssim threshold [0.0, 1.0]
-            frame2frame (bool, optional): detect keyframe by frame to frame. Defaults to True.
+            frame2frame: Deprecated legacy argument. New policy manifests always
+                compare with the most recently selected frame.
         """
         assert 0.0 <= threshold <= 1.0, "threshold must be in [0.0, 1.0]"
         super().__init__(input_adapter)
         self.threshold = threshold
-        self.frame2frame = frame2frame
+        if frame2frame:
+            raise ValueError("frame2frame=True is non-causal for the frozen policy protocol")
         
     
     def find_keyframes(self) -> pl.DataFrame:
@@ -61,13 +63,8 @@ class KeyFrameSSIMThreshold(KeyFrameDetector):
             else:
                 score = img_ssim(former_frame, current_frame)
                 item["score"] = score
-                if self.frame2frame:
-                    if score <= self.threshold:
-                        item["keyframe"] = True
+                if score <= self.threshold:
+                    item["keyframe"] = True
                     former_frame = current_frame
-                else:
-                    if score <= self.threshold:
-                        item["keyframe"] = True
-                        former_frame = current_frame
             keyframes.append(item)
         return pl.DataFrame(keyframes)
