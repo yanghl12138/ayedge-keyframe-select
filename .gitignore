@@ -1,0 +1,20 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local datasets, media samples, and generated experiment artifacts
+bdd100k_sample/
+bdd100k_sample_2/
+data/
+results_*/
+keyframe_list_200/
+*.parquet
+*.xlsx
+*.ipynb
