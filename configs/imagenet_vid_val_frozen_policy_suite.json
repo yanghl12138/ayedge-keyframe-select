@@ -1,0 +1,24 @@
+{
+  "schema_version": "aye-edge-keyframe-suite-config-v1",
+  "suite_id": "imagenet_vid_val_frozen_p13_p33",
+  "manifest": "/home/yang/datasets/converted/imagenet_vid/manifests/frames.val.jsonl",
+  "image_root": "/home/yang/datasets/ILSVRC2015/Data/VID",
+  "dataset": "imagenet_vid",
+  "split": "val",
+  "output_dir": "outputs/imagenet_vid_val_frozen_p13_p33",
+  "seed": 42,
+  "expected_manifest_sha256": "d8a5f74c756c7538cd9d8937b9dfd535b32597c52e3b5100b3cbc697f54a8388",
+  "expected_row_count": 176126,
+  "policies": [
+    {"family": "all_frames", "value": null},
+    {"family": "fixed_interval", "value": 2},
+    {"family": "fixed_interval", "value": 4},
+    {"family": "fixed_interval", "value": 8},
+    {"family": "ssim", "value": 0.5},
+    {"family": "ssim", "value": 0.6},
+    {"family": "ssim", "value": 0.7},
+    {"family": "reducto_diffpeak", "value": 0.3},
+    {"family": "reducto_diffpeak", "value": 0.5},
+    {"family": "reducto_diffpeak", "value": 0.7}
+  ]
+}

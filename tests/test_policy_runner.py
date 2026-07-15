@@ -15,10 +15,11 @@ from generate_keyframe_list import write_selected_frame_lists
 from keyframe.input_adapter import FrameMetadata, FramePacket, ManifestAdapter, sha256_file
 from keyframe.policy_cli import main as policy_cli_main
 from keyframe.policy_runner import PolicySpec, iter_policy_rows, run_policy
-from keyframe.policy_suite import FROZEN_POLICY_IDS, SuiteDecisionEngine, load_suite_config, run_suite
+from keyframe.policy_suite import FROZEN_POLICY_IDS, SuiteConfig, SuiteDecisionEngine, load_suite_config, run_suite
 
 
 MANIFEST_SHA256 = "a" * 64
+TEST_GIT_COMMIT = "1" * 40
 
 
 def packet(video_id: str, frame_index: int, value: int, image_id: int | None = None) -> FramePacket:
@@ -41,14 +42,24 @@ def packet(video_id: str, frame_index: int, value: int, image_id: int | None = N
     )
 
 
-def frozen_suite_config(manifest: Path, image_root: Path, output_dir: Path, *, seed: int = 42) -> dict[str, object]:
-    return {
+def frozen_suite_config(
+    manifest: Path,
+    image_root: Path,
+    output_dir: Path,
+    *,
+    seed: int = 42,
+    dataset: str = "ua_detrac",
+    split: str = "dev_val",
+    expected_manifest_sha256: str | None = None,
+    expected_row_count: int | None = None,
+) -> dict[str, object]:
+    config: dict[str, object] = {
         "schema_version": "aye-edge-keyframe-suite-config-v1",
-        "suite_id": "test_ua_detrac_dev_val_frozen_suite",
+        "suite_id": f"test_{dataset}_{split}_frozen_suite",
         "manifest": str(manifest),
         "image_root": str(image_root),
-        "dataset": "ua_detrac",
-        "split": "dev_val",
+        "dataset": dataset,
+        "split": split,
         "output_dir": str(output_dir),
         "seed": seed,
         "policies": [
@@ -64,6 +75,16 @@ def frozen_suite_config(manifest: Path, image_root: Path, output_dir: Path, *, s
             {"family": "reducto_diffpeak", "value": 0.7},
         ],
     }
+    if expected_manifest_sha256 is not None:
+        config["expected_manifest_sha256"] = expected_manifest_sha256
+    if expected_row_count is not None:
+        config["expected_row_count"] = expected_row_count
+    return config
+
+
+def run_suite_with_clean_git(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
+    with patch("keyframe.policy_suite.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
+        return run_suite(config, output_dir=output_dir)
 
 
 def write_ua_fixture(root: Path, *, include_gap: bool = False) -> tuple[Path, Path]:
@@ -295,7 +316,7 @@ class PolicySuiteTest(unittest.TestCase):
 
             original_imread = cv2.imread
             with patch("keyframe.input_adapter.cv2.imread", wraps=original_imread) as read_image:
-                run_suite(config)
+                run_suite_with_clean_git(config)
             self.assertEqual(read_image.call_count, 7)
             self.assertEqual({path.stem for path in output_dir.glob("*.jsonl")}, set(FROZEN_POLICY_IDS))
 
@@ -326,6 +347,7 @@ class PolicySuiteTest(unittest.TestCase):
             summary = json.loads((output_dir / "suite_summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["source_manifest_sha256"], sha256_file(manifest_path))
             self.assertEqual(summary["source_config_sha256"], sha256_file(config_path))
+            self.assertEqual(summary["git_commit"], TEST_GIT_COMMIT)
             self.assertEqual(summary["policy_count"], 10)
             self.assertTrue(all(item["row_count"] == 7 for item in summary["policies"]))
             self.assertTrue(all(item["output_sha256"] == sha256_file(output_dir / item["output_file"]) for item in summary["policies"]))
@@ -345,8 +367,8 @@ class PolicySuiteTest(unittest.TestCase):
             config_path = root / "suite.json"
             config_path.write_text(json.dumps(frozen_suite_config(manifest_path, image_root, root / "configured-output")), encoding="utf-8")
             config = load_suite_config(config_path)
-            first = run_suite(config, output_dir=root / "first")
-            second = run_suite(config, output_dir=root / "second")
+            first = run_suite_with_clean_git(config, output_dir=root / "first")
+            second = run_suite_with_clean_git(config, output_dir=root / "second")
             for output_name in [*(f"{policy_id}.jsonl" for policy_id in FROZEN_POLICY_IDS), "suite_summary.json"]:
                 self.assertEqual((first / output_name).read_bytes(), (second / output_name).read_bytes())
 
@@ -359,7 +381,7 @@ class PolicySuiteTest(unittest.TestCase):
             config_data = frozen_suite_config(manifest_path, image_root, output_dir)
             config_path.write_text(json.dumps(config_data), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "contiguous"):
-                run_suite(load_suite_config(config_path))
+                run_suite_with_clean_git(load_suite_config(config_path))
             self.assertFalse(output_dir.exists())
             self.assertEqual(list(root.glob(".failed-output.staging-*")), [])
 
@@ -379,8 +401,93 @@ class PolicySuiteTest(unittest.TestCase):
             sentinel = output_dir / "keep"
             sentinel.write_text("unchanged", encoding="utf-8")
             with self.assertRaises(FileExistsError):
-                run_suite(load_suite_config(config_path))
+                run_suite_with_clean_git(load_suite_config(config_path))
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
+
+    def test_config_accepts_only_frozen_production_pairs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_ua_fixture(root)
+            config_path = root / "suite.json"
+            for dataset, split in (("ua_detrac", "dev_val"), ("imagenet_vid", "val")):
+                config_path.write_text(
+                    json.dumps(frozen_suite_config(manifest_path, image_root, root / "output", dataset=dataset, split=split)),
+                    encoding="utf-8",
+                )
+                loaded = load_suite_config(config_path)
+                self.assertEqual((loaded.dataset, loaded.split), (dataset, split))
+
+            config_path.write_text(
+                json.dumps(frozen_suite_config(manifest_path, image_root, root / "output", dataset="ua_detrac", split="val")),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "dataset/split"):
+                load_suite_config(config_path)
+
+    def test_expected_manifest_hash_and_row_count_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_ua_fixture(root)
+            config_path = root / "suite.json"
+
+            hash_output = root / "hash-output"
+            hash_config = frozen_suite_config(
+                manifest_path,
+                image_root,
+                hash_output,
+                dataset="imagenet_vid",
+                split="val",
+                expected_manifest_sha256="0" * 64,
+                expected_row_count=7,
+            )
+            config_path.write_text(json.dumps(hash_config), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                run_suite_with_clean_git(load_suite_config(config_path))
+            self.assertFalse(hash_output.exists())
+
+            count_output = root / "count-output"
+            count_config = frozen_suite_config(
+                manifest_path,
+                image_root,
+                count_output,
+                dataset="imagenet_vid",
+                split="val",
+                expected_manifest_sha256=sha256_file(manifest_path),
+                expected_row_count=8,
+            )
+            config_path.write_text(json.dumps(count_config), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "row count mismatch"):
+                run_suite_with_clean_git(load_suite_config(config_path))
+            self.assertFalse(count_output.exists())
+            self.assertEqual(list(root.glob(".count-output.staging-*")), [])
+
+    def test_launch_requires_clean_git_and_freezes_start_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_ua_fixture(root)
+            config_path = root / "suite.json"
+            output_dir = root / "output"
+            config_path.write_text(json.dumps(frozen_suite_config(manifest_path, image_root, output_dir)), encoding="utf-8")
+            config = load_suite_config(config_path)
+
+            with (
+                patch("keyframe.policy_suite._git_head", return_value=TEST_GIT_COMMIT),
+                patch("keyframe.policy_suite._git_status_porcelain", return_value=" M README.md\n"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "dirty Git worktree"):
+                    run_suite(config)
+            self.assertFalse(output_dir.exists())
+
+            launch_commit = "2" * 40
+            later_commit = "3" * 40
+            with (
+                patch("keyframe.policy_suite._git_status_porcelain", return_value=""),
+                patch("keyframe.policy_suite._git_head", side_effect=[launch_commit, launch_commit, later_commit]) as git_head,
+            ):
+                run_suite(config)
+                self.assertEqual(git_head(), later_commit)
+            summary = json.loads((output_dir / "suite_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["git_commit"], launch_commit)
 
 
 if __name__ == "__main__":

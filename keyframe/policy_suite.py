@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import string
 import subprocess
 from typing import Any, Iterable
 from uuid import uuid4
@@ -27,6 +28,7 @@ from .policy_runner import (
 
 SUITE_SCHEMA_VERSION = "aye-edge-keyframe-suite-v1"
 SUITE_CONFIG_SCHEMA_VERSION = "aye-edge-keyframe-suite-config-v1"
+PRODUCTION_DATASET_SPLITS = frozenset((("ua_detrac", "dev_val"), ("imagenet_vid", "val")))
 
 
 def frozen_policy_specs() -> tuple[PolicySpec, ...]:
@@ -53,6 +55,8 @@ class SuiteConfig:
     policies: tuple[PolicySpec, ...]
     source_config_path: Path
     source_config_sha256: str
+    expected_manifest_sha256: str | None
+    expected_row_count: int | None
 
 
 @dataclass
@@ -146,6 +150,8 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
         "output_dir",
         "seed",
         "policies",
+        "expected_manifest_sha256",
+        "expected_row_count",
     }
     unknown_keys = set(config) - expected_keys
     if unknown_keys:
@@ -155,8 +161,22 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
         raise ValueError(f"suite config seed must be the frozen value {SEED}")
     dataset = _require_string(config, "dataset")
     split = _require_string(config, "split")
-    if dataset != "ua_detrac" or split != "dev_val":
-        raise ValueError("the frozen production suite only supports dataset='ua_detrac' and split='dev_val'")
+    if (dataset, split) not in PRODUCTION_DATASET_SPLITS:
+        raise ValueError(f"suite config dataset/split must be one of {sorted(PRODUCTION_DATASET_SPLITS)}")
+    expected_manifest_sha256 = config.get("expected_manifest_sha256")
+    if expected_manifest_sha256 is not None:
+        if (
+            not isinstance(expected_manifest_sha256, str)
+            or len(expected_manifest_sha256) != 64
+            or any(character not in string.hexdigits for character in expected_manifest_sha256)
+            or expected_manifest_sha256 != expected_manifest_sha256.lower()
+        ):
+            raise ValueError("suite config expected_manifest_sha256 must be a lowercase 64-character SHA256")
+    expected_row_count = config.get("expected_row_count")
+    if expected_row_count is not None and (
+        not isinstance(expected_row_count, int) or isinstance(expected_row_count, bool) or expected_row_count < 0
+    ):
+        raise ValueError("suite config expected_row_count must be a non-negative integer")
     return SuiteConfig(
         suite_id=_require_string(config, "suite_id"),
         manifest=Path(_require_string(config, "manifest")),
@@ -168,22 +188,47 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
         policies=_parse_policies(config.get("policies")),
         source_config_path=config_path.resolve(),
         source_config_sha256=sha256_file(config_path),
+        expected_manifest_sha256=expected_manifest_sha256,
+        expected_row_count=expected_row_count,
     )
 
 
-def _git_commit() -> str:
+def _run_git(*args: str) -> str:
     repo_root = Path(__file__).resolve().parents[1]
     result = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
+        ["git", *args],
         cwd=repo_root,
         check=False,
         capture_output=True,
         text=True,
     )
-    commit = result.stdout.strip()
-    if result.returncode != 0 or len(commit) != 40:
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"Git provenance command failed: git {' '.join(args)}: {detail}")
+    return result.stdout
+
+
+def _git_head() -> str:
+    commit = _run_git("rev-parse", "HEAD").strip()
+    if len(commit) != 40 or any(character not in string.hexdigits for character in commit):
         raise RuntimeError("cannot determine the keyframe_select Git commit for suite provenance")
-    return commit
+    return commit.lower()
+
+
+def _git_status_porcelain() -> str:
+    return _run_git("status", "--porcelain", "--untracked-files=all")
+
+
+def capture_launch_git_commit() -> str:
+    """Require a clean repository and freeze a stable commit before decoding."""
+    commit_before = _git_head()
+    dirty_status = _git_status_porcelain()
+    if dirty_status.strip():
+        raise RuntimeError("refusing suite launch from a dirty Git worktree")
+    commit_after = _git_head()
+    if commit_before != commit_after:
+        raise RuntimeError("refusing suite launch because HEAD changed during provenance capture")
+    return commit_after
 
 
 def _write_json_line(handle: Any, row: dict[str, Any]) -> None:
@@ -198,7 +243,13 @@ def _flush_and_close(handles: Iterable[Any]) -> None:
         handle.close()
 
 
-def _summary(config: SuiteConfig, stats: list[PolicyOutputStats], stage_dir: Path, manifest_sha256: str) -> dict[str, Any]:
+def _summary(
+    config: SuiteConfig,
+    stats: list[PolicyOutputStats],
+    stage_dir: Path,
+    manifest_sha256: str,
+    launch_git_commit: str,
+) -> dict[str, Any]:
     policy_summaries = []
     for item in stats:
         output_name = f"{item.spec.policy_id}.jsonl"
@@ -221,9 +272,12 @@ def _summary(config: SuiteConfig, stats: list[PolicyOutputStats], stage_dir: Pat
         "suite_id": config.suite_id,
         "source_manifest": str(config.manifest),
         "source_manifest_sha256": manifest_sha256,
+        "expected_source_manifest_sha256": config.expected_manifest_sha256,
+        "source_row_count": stats[0].row_count if stats else 0,
+        "expected_source_row_count": config.expected_row_count,
         "source_config": str(config.source_config_path),
         "source_config_sha256": config.source_config_sha256,
-        "git_commit": _git_commit(),
+        "git_commit": launch_git_commit,
         "dataset": config.dataset,
         "split": config.split,
         "seed": config.seed,
@@ -242,10 +296,22 @@ def _summary(config: SuiteConfig, stats: list[PolicyOutputStats], stage_dir: Pat
 
 def run_suite(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
     """Generate and atomically publish all frozen policy decision manifests."""
+    launch_git_commit = capture_launch_git_commit()
     target_dir = (output_dir or config.output_dir).resolve()
     if target_dir.exists():
         raise FileExistsError(f"refusing to overwrite existing suite output directory: {target_dir}")
     target_dir.parent.mkdir(parents=True, exist_ok=True)
+    adapter = ManifestAdapter(
+        config.manifest,
+        config.image_root,
+        dataset=config.dataset,
+        split=config.split,
+    )
+    if config.expected_manifest_sha256 is not None and adapter.manifest_sha256 != config.expected_manifest_sha256:
+        raise ValueError(
+            f"source manifest SHA256 mismatch: expected {config.expected_manifest_sha256}, "
+            f"received {adapter.manifest_sha256}"
+        )
     stage_dir = target_dir.parent / f".{target_dir.name}.staging-{uuid4().hex}"
     stage_dir.mkdir()
 
@@ -256,12 +322,6 @@ def run_suite(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
         for spec in config.policies:
             handles.append((stage_dir / f"{spec.policy_id}.jsonl").open("w", encoding="utf-8"))
 
-        adapter = ManifestAdapter(
-            config.manifest,
-            config.image_root,
-            dataset=config.dataset,
-            split=config.split,
-        )
         for packet in adapter.iter_packets():
             for index, row in enumerate(engine.process(packet)):
                 _write_json_line(handles[index], row)
@@ -269,10 +329,15 @@ def run_suite(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
                 stats[index].selected_count += int(row["selected"])
                 if stats[index].run_id is None:
                     stats[index].run_id = str(row["run_id"])
+        source_row_count = stats[0].row_count if stats else 0
+        if config.expected_row_count is not None and source_row_count != config.expected_row_count:
+            raise ValueError(
+                f"source manifest row count mismatch: expected {config.expected_row_count}, received {source_row_count}"
+            )
         _flush_and_close(handles)
         handles.clear()
 
-        summary = _summary(config, stats, stage_dir, adapter.manifest_sha256)
+        summary = _summary(config, stats, stage_dir, adapter.manifest_sha256, launch_git_commit)
         summary_path = stage_dir / "suite_summary.json"
         with summary_path.open("w", encoding="utf-8") as handle:
             json.dump(summary, handle, sort_keys=True, allow_nan=False, separators=(",", ":"))
