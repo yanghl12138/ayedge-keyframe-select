@@ -15,6 +15,7 @@ from generate_keyframe_list import write_selected_frame_lists
 from keyframe.input_adapter import FrameMetadata, FramePacket, ManifestAdapter, sha256_file
 from keyframe.policy_cli import main as policy_cli_main
 from keyframe.policy_runner import PolicySpec, iter_policy_rows, run_policy
+from keyframe.policy_suite import FROZEN_POLICY_IDS, SuiteDecisionEngine, load_suite_config, run_suite
 
 
 MANIFEST_SHA256 = "a" * 64
@@ -38,6 +39,64 @@ def packet(video_id: str, frame_index: int, value: int, image_id: int | None = N
             manifest_sha256=MANIFEST_SHA256,
         ),
     )
+
+
+def frozen_suite_config(manifest: Path, image_root: Path, output_dir: Path, *, seed: int = 42) -> dict[str, object]:
+    return {
+        "schema_version": "aye-edge-keyframe-suite-config-v1",
+        "suite_id": "test_ua_detrac_dev_val_frozen_suite",
+        "manifest": str(manifest),
+        "image_root": str(image_root),
+        "dataset": "ua_detrac",
+        "split": "dev_val",
+        "output_dir": str(output_dir),
+        "seed": seed,
+        "policies": [
+            {"family": "all_frames", "value": None},
+            {"family": "fixed_interval", "value": 2},
+            {"family": "fixed_interval", "value": 4},
+            {"family": "fixed_interval", "value": 8},
+            {"family": "ssim", "value": 0.5},
+            {"family": "ssim", "value": 0.6},
+            {"family": "ssim", "value": 0.7},
+            {"family": "reducto_diffpeak", "value": 0.3},
+            {"family": "reducto_diffpeak", "value": 0.5},
+            {"family": "reducto_diffpeak", "value": 0.7},
+        ],
+    }
+
+
+def write_ua_fixture(root: Path, *, include_gap: bool = False) -> tuple[Path, Path]:
+    image_root = root / "images"
+    manifest_path = root / "frames.dev_val.jsonl"
+    records = []
+    image_id = 1
+    # The first sequence makes the 0.3 and 0.5 DiffPeak references diverge.
+    sequences = ((9, (0, 102, 153, 204)), (10, (0, 30, 60)))
+    for video_id, values in sequences:
+        for frame_index, value in enumerate(values):
+            relative_path = Path(f"MVI_{video_id:05d}") / f"img{frame_index + 1:05d}.jpg"
+            image_path = image_root / relative_path
+            image_path.parent.mkdir(parents=True, exist_ok=True)
+            if not include_gap or not (video_id == 9 and frame_index == 1):
+                record_frame_index = frame_index + 1 if include_gap and video_id == 9 else frame_index
+                records.append(
+                    {
+                        "id": image_id,
+                        "file_name": relative_path.as_posix(),
+                        "video_id": video_id,
+                        "frame_id": frame_index + 1,
+                        "frame_index": record_frame_index,
+                        "sequence_name": f"MVI_{video_id:05d}",
+                        "frame_rate": 25,
+                    }
+                )
+            image_id += 1
+            written = cv2.imwrite(str(image_path), np.full((32, 32, 3), value, dtype=np.uint8))
+            if not written:
+                raise AssertionError(f"cannot write fixture image: {image_path}")
+    manifest_path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    return manifest_path, image_root
 
 
 class PolicyRunnerTest(unittest.TestCase):
@@ -222,6 +281,106 @@ class PolicyRunnerTest(unittest.TestCase):
             counts = write_selected_frame_lists(source, root / "output", [0.3, 0.5, 0.7])
             self.assertEqual(counts, {0.3: 1, 0.5: 1, 0.7: 0})
             self.assertEqual(json.loads((root / "output/threshold_0.30.json").read_text()), ["diff_video_0004.jpg"])
+
+
+class PolicySuiteTest(unittest.TestCase):
+    def test_suite_matches_single_policy_rows_with_one_decode_per_source_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_ua_fixture(root)
+            config_path = root / "suite.json"
+            output_dir = root / "suite-output"
+            config_path.write_text(json.dumps(frozen_suite_config(manifest_path, image_root, output_dir)), encoding="utf-8")
+            config = load_suite_config(config_path)
+
+            original_imread = cv2.imread
+            with patch("keyframe.input_adapter.cv2.imread", wraps=original_imread) as read_image:
+                run_suite(config)
+            self.assertEqual(read_image.call_count, 7)
+            self.assertEqual({path.stem for path in output_dir.glob("*.jsonl")}, set(FROZEN_POLICY_IDS))
+
+            for policy_id in FROZEN_POLICY_IDS:
+                if policy_id == "all_frames":
+                    cli_args = ["--policy", "all_frames"]
+                elif policy_id.startswith("fixed_interval_"):
+                    cli_args = ["--policy", "fixed_interval", "--value", policy_id.rsplit("_", 1)[1]]
+                elif policy_id.startswith("reducto_diffpeak_"):
+                    cli_args = ["--policy", "reducto_diffpeak", "--value", policy_id.rsplit("_", 1)[1]]
+                else:
+                    cli_args = ["--policy", "ssim", "--value", policy_id.rsplit("_", 1)[1]]
+                single_output = root / f"single-{policy_id}.jsonl"
+                policy_cli_main(
+                    [
+                        "--manifest", str(manifest_path), "--image-root", str(image_root),
+                        "--dataset", "ua_detrac", "--split", "dev_val", "--output", str(single_output),
+                        *cli_args,
+                    ]
+                )
+                self.assertEqual((output_dir / f"{policy_id}.jsonl").read_bytes(), single_output.read_bytes())
+
+            diffpeak_03 = [json.loads(line) for line in (output_dir / "reducto_diffpeak_0.3.jsonl").read_text().splitlines()]
+            diffpeak_05 = [json.loads(line) for line in (output_dir / "reducto_diffpeak_0.5.jsonl").read_text().splitlines()]
+            self.assertEqual([row["selected"] for row in diffpeak_03[:4]], [True, True, False, True])
+            self.assertEqual([row["selected"] for row in diffpeak_05[:4]], [True, False, True, False])
+
+            summary = json.loads((output_dir / "suite_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["source_manifest_sha256"], sha256_file(manifest_path))
+            self.assertEqual(summary["source_config_sha256"], sha256_file(config_path))
+            self.assertEqual(summary["policy_count"], 10)
+            self.assertTrue(all(item["row_count"] == 7 for item in summary["policies"]))
+            self.assertTrue(all(item["output_sha256"] == sha256_file(output_dir / item["output_file"]) for item in summary["policies"]))
+
+    def test_suite_is_deterministic_and_engine_keeps_only_policy_references(self) -> None:
+        engine = SuiteDecisionEngine([PolicySpec("ssim", 0.5), PolicySpec("reducto_diffpeak", 0.3)])
+        for frame_index in range(100):
+            engine.process(packet("state", frame_index, (frame_index * 17) % 256, image_id=frame_index + 1))
+            self.assertLessEqual(engine.image_policy_reference_count, engine.image_policy_count)
+            self.assertLessEqual(engine.image_policy_reference_count, 2)
+        engine.process(packet("next", 0, 0, image_id=101))
+        self.assertEqual(engine.image_policy_reference_count, 2)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_ua_fixture(root)
+            config_path = root / "suite.json"
+            config_path.write_text(json.dumps(frozen_suite_config(manifest_path, image_root, root / "configured-output")), encoding="utf-8")
+            config = load_suite_config(config_path)
+            first = run_suite(config, output_dir=root / "first")
+            second = run_suite(config, output_dir=root / "second")
+            for output_name in [*(f"{policy_id}.jsonl" for policy_id in FROZEN_POLICY_IDS), "suite_summary.json"]:
+                self.assertEqual((first / output_name).read_bytes(), (second / output_name).read_bytes())
+
+    def test_suite_rejects_invalid_config_and_publishes_nothing_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_ua_fixture(root, include_gap=True)
+            output_dir = root / "failed-output"
+            config_path = root / "suite.json"
+            config_data = frozen_suite_config(manifest_path, image_root, output_dir)
+            config_path.write_text(json.dumps(config_data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "contiguous"):
+                run_suite(load_suite_config(config_path))
+            self.assertFalse(output_dir.exists())
+            self.assertEqual(list(root.glob(".failed-output.staging-*")), [])
+
+            config_data["seed"] = 7
+            config_path.write_text(json.dumps(config_data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "seed"):
+                load_suite_config(config_path)
+            config_data["seed"] = 42
+            config_data["policies"] = config_data["policies"][:-1]
+            config_path.write_text(json.dumps(config_data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "frozen ordered set"):
+                load_suite_config(config_path)
+
+            config_data = frozen_suite_config(manifest_path, image_root, output_dir)
+            config_path.write_text(json.dumps(config_data), encoding="utf-8")
+            output_dir.mkdir()
+            sentinel = output_dir / "keep"
+            sentinel.write_text("unchanged", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                run_suite(load_suite_config(config_path))
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
 
 
 if __name__ == "__main__":

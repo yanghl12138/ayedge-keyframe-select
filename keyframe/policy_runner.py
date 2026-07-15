@@ -94,6 +94,122 @@ def _validate_packet(packet: FramePacket) -> None:
         raise ValueError(f"empty decoded frame for {metadata.video_id}:{metadata.frame_id}")
 
 
+class PacketStreamValidator:
+    """Validate a streaming manifest without retaining decoded source frames."""
+
+    def __init__(self) -> None:
+        self._current_video_key: tuple[str, str, str] | None = None
+        self._expected_frame_index = 0
+        self._closed_video_keys: set[tuple[str, str, str]] = set()
+        self._seen_image_ids: set[int] = set()
+        self._manifest_sha256: str | None = None
+
+    def validate(self, packet: FramePacket) -> bool:
+        """Validate a packet and return whether it starts a new video."""
+        _validate_packet(packet)
+        metadata = packet.metadata
+        video_key = (metadata.dataset, metadata.split, metadata.video_id)
+        if not isinstance(metadata.image_id, int) or isinstance(metadata.image_id, bool):
+            raise ValueError(f"image_id must be an integer for {metadata.video_id}:{metadata.frame_id}")
+        if metadata.image_id in self._seen_image_ids:
+            raise ValueError(f"duplicate image_id {metadata.image_id}")
+        self._seen_image_ids.add(metadata.image_id)
+
+        is_new_video = video_key != self._current_video_key
+        if is_new_video:
+            if video_key in self._closed_video_keys:
+                raise ValueError(f"video_id {metadata.video_id!r} is not one contiguous block")
+            if self._current_video_key is not None:
+                self._closed_video_keys.add(self._current_video_key)
+            self._current_video_key = video_key
+            self._expected_frame_index = 0
+        if metadata.frame_index != self._expected_frame_index:
+            raise ValueError(
+                f"{video_key} must start at frame_index 0 and be contiguous; expected {self._expected_frame_index}, "
+                f"received {metadata.frame_index}"
+            )
+        self._expected_frame_index += 1
+
+        if self._manifest_sha256 is None:
+            self._manifest_sha256 = metadata.manifest_sha256
+        elif metadata.manifest_sha256 != self._manifest_sha256:
+            raise ValueError("all frame packets in one policy run must share manifest_sha256")
+        return is_new_video
+
+
+class PolicyDecisionState:
+    """Independent causal state for one policy in a decoded frame stream."""
+
+    def __init__(self, spec: PolicySpec, *, seed: int) -> None:
+        self.spec = spec
+        self.seed = seed
+        self.config_sha256 = build_config_sha256(spec, seed)
+        self.selected_reference: np.ndarray | None = None
+
+    @property
+    def retains_image_reference(self) -> bool:
+        return self.spec.family in ("ssim", "reducto_diffpeak")
+
+    def begin_video(self) -> None:
+        self.selected_reference = None
+
+    def decide(self, packet: FramePacket) -> tuple[bool, str, float | None]:
+        metadata = packet.metadata
+        score: float | None = None
+        if metadata.frame_index == 0:
+            selected = True
+            reason = "first_frame"
+        elif self.spec.family == "all_frames":
+            selected = True
+            reason = "all_frames"
+        elif self.spec.family == "fixed_interval":
+            interval = int(self.spec.value)
+            selected = metadata.frame_index % interval == 0
+            reason = "interval" if selected else "interval_skip"
+        else:
+            if self.selected_reference is None:
+                raise AssertionError("contiguous video validation must establish a selected reference")
+            if self.spec.family == "ssim":
+                score = _ssim_score(self.selected_reference, packet.frame)
+                selected = score < float(self.spec.value)
+                reason = "similarity_below_threshold" if selected else "similarity_at_or_above_threshold"
+            else:
+                score = diffpeak_score(self.selected_reference, packet.frame)
+                selected = score >= float(self.spec.value)
+                reason = "difference_at_or_above_threshold" if selected else "difference_below_threshold"
+
+        if self.retains_image_reference and selected:
+            self.selected_reference = packet.frame
+        return selected, reason, score
+
+    def row(self, packet: FramePacket, selected: bool, reason: str, score: float | None, *, run_id: str | None) -> dict[str, Any]:
+        metadata = packet.metadata
+        resolved_run_id = run_id or f"{self.spec.policy_id}-{metadata.manifest_sha256[:12]}-{self.config_sha256[:12]}"
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": resolved_run_id,
+            "dataset": metadata.dataset,
+            "split": metadata.split,
+            "video_id": metadata.video_id,
+            "frame_id": metadata.frame_id,
+            "image_id": metadata.image_id,
+            "frame_index": metadata.frame_index,
+            "timestamp_ms": metadata.timestamp_ms,
+            "policy_id": self.spec.policy_id,
+            "policy_family": self.spec.family,
+            "policy_value": self.spec.value,
+            "score": score,
+            "selected": selected,
+            "reason": reason,
+            "manifest_sha256": metadata.manifest_sha256,
+            "config_sha256": self.config_sha256,
+            "seed": self.seed,
+            "input_file_name": metadata.file_name,
+            "input_source_path": metadata.source_path,
+            "input_fps": metadata.fps,
+        }
+
+
 def iter_policy_rows(
     packets: Iterable[FramePacket],
     spec: PolicySpec,
@@ -108,92 +224,14 @@ def iter_policy_rows(
     remain contiguous, so an accidental partial manifest cannot change policy
     reference state silently.
     """
-    config_sha256 = build_config_sha256(spec, seed)
-    current_video_key: tuple[str, str, str] | None = None
-    expected_frame_index = 0
-    closed_video_keys: set[tuple[str, str, str]] = set()
-    selected_reference: np.ndarray | None = None
-    seen_image_ids: set[int] = set()
-    manifest_sha256: str | None = None
+    validator = PacketStreamValidator()
+    state = PolicyDecisionState(spec, seed=seed)
 
     for packet in packets:
-        _validate_packet(packet)
-        metadata = packet.metadata
-        video_key = (metadata.dataset, metadata.split, metadata.video_id)
-        if not isinstance(metadata.image_id, int) or isinstance(metadata.image_id, bool):
-            raise ValueError(f"image_id must be an integer for {metadata.video_id}:{metadata.frame_id}")
-        if metadata.image_id in seen_image_ids:
-            raise ValueError(f"duplicate image_id {metadata.image_id}")
-        seen_image_ids.add(metadata.image_id)
-        if video_key != current_video_key:
-            if video_key in closed_video_keys:
-                raise ValueError(f"video_id {metadata.video_id!r} is not one contiguous block")
-            if current_video_key is not None:
-                closed_video_keys.add(current_video_key)
-            current_video_key = video_key
-            expected_frame_index = 0
-            selected_reference = None
-        if metadata.frame_index != expected_frame_index:
-            raise ValueError(
-                f"{video_key} must start at frame_index 0 and be contiguous; expected {expected_frame_index}, "
-                f"received {metadata.frame_index}"
-            )
-        expected_frame_index += 1
-        if manifest_sha256 is None:
-            manifest_sha256 = metadata.manifest_sha256
-        elif metadata.manifest_sha256 != manifest_sha256:
-            raise ValueError("all frame packets in one policy run must share manifest_sha256")
-
-        score: float | None = None
-        if metadata.frame_index == 0:
-            selected = True
-            reason = "first_frame"
-            selected_reference = packet.frame
-        elif spec.family == "all_frames":
-            selected = True
-            reason = "all_frames"
-        elif spec.family == "fixed_interval":
-            interval = int(spec.value)
-            selected = metadata.frame_index % interval == 0
-            reason = "interval" if selected else "interval_skip"
-        else:
-            if selected_reference is None:
-                raise AssertionError("contiguous video validation must establish a selected reference")
-            reference = selected_reference
-            score = _ssim_score(reference, packet.frame) if spec.family == "ssim" else diffpeak_score(reference, packet.frame)
-            if spec.family == "ssim":
-                selected = score < float(spec.value)
-                reason = "similarity_below_threshold" if selected else "similarity_at_or_above_threshold"
-            else:
-                selected = score >= float(spec.value)
-                reason = "difference_at_or_above_threshold" if selected else "difference_below_threshold"
-            if selected:
-                selected_reference = packet.frame
-
-        resolved_run_id = run_id or f"{spec.policy_id}-{metadata.manifest_sha256[:12]}-{config_sha256[:12]}"
-        yield {
-            "schema_version": SCHEMA_VERSION,
-            "run_id": resolved_run_id,
-            "dataset": metadata.dataset,
-            "split": metadata.split,
-            "video_id": metadata.video_id,
-            "frame_id": metadata.frame_id,
-            "image_id": metadata.image_id,
-            "frame_index": metadata.frame_index,
-            "timestamp_ms": metadata.timestamp_ms,
-            "policy_id": spec.policy_id,
-            "policy_family": spec.family,
-            "policy_value": spec.value,
-            "score": score,
-            "selected": selected,
-            "reason": reason,
-            "manifest_sha256": metadata.manifest_sha256,
-            "config_sha256": config_sha256,
-            "seed": seed,
-            "input_file_name": metadata.file_name,
-            "input_source_path": metadata.source_path,
-            "input_fps": metadata.fps,
-        }
+        if validator.validate(packet):
+            state.begin_video()
+        selected, reason, score = state.decide(packet)
+        yield state.row(packet, selected, reason, score, run_id=run_id)
 
 
 def run_policy(
