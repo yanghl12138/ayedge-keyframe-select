@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import Future
 import io
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+import keyframe.policy_suite_parallel as parallel_module
 from keyframe.input_adapter import ManifestAdapter, sha256_file
 from keyframe.policy_suite import FROZEN_NON_ALL_FRAMES_POLICY_IDS, load_suite_config, run_suite
 from keyframe.policy_suite_parallel import (
@@ -41,6 +43,125 @@ class FlushCountingStringIO(io.StringIO):
 class Counter:
     def __init__(self) -> None:
         self.value = 0
+
+
+class FailingReadCounter:
+    def __init__(self) -> None:
+        self.read_attempts = 0
+        self.write_attempts = 0
+
+    @property
+    def value(self) -> int:
+        self.read_attempts += 1
+        raise RuntimeError("injected counter read failure")
+
+    @value.setter
+    def value(self, value: int) -> None:
+        self.write_attempts += 1
+
+
+class FailingWriteCounter:
+    def __init__(self) -> None:
+        self._value = 0
+        self.read_attempts = 0
+        self.write_attempts = 0
+
+    @property
+    def value(self) -> int:
+        self.read_attempts += 1
+        return self._value
+
+    @value.setter
+    def value(self, value: int) -> None:
+        self.write_attempts += 1
+        raise RuntimeError("injected counter write failure")
+
+
+class FailOnRepeatedPostWriteReadCounter:
+    def __init__(self) -> None:
+        self._value = 0
+        self.read_attempts = 0
+        self.write_attempts = 0
+        self.post_write_reads = 0
+
+    @property
+    def value(self) -> int:
+        self.read_attempts += 1
+        if self.write_attempts:
+            self.post_write_reads += 1
+            if self.post_write_reads > 1:
+                raise RuntimeError("injected main counter read failure")
+        return self._value
+
+    @value.setter
+    def value(self, value: int) -> None:
+        self.write_attempts += 1
+        self._value = value
+
+
+class InjectedManager:
+    def __init__(self) -> None:
+        self.counters: list[FailOnRepeatedPostWriteReadCounter] = []
+        self.shutdown_count = 0
+
+    def Value(self, typecode: str, value: int) -> FailOnRepeatedPostWriteReadCounter:
+        if typecode != "i" or value != 0:
+            raise AssertionError("unexpected Manager.Value arguments")
+        counter = FailOnRepeatedPostWriteReadCounter()
+        self.counters.append(counter)
+        return counter
+
+    def shutdown(self) -> None:
+        self.shutdown_count += 1
+
+
+class InjectedContext:
+    def __init__(self, manager: InjectedManager) -> None:
+        self.manager = manager
+
+    def Manager(self) -> InjectedManager:
+        return self.manager
+
+
+class InlineFuture(Future[object]):
+    def __init__(self, function: object, task: ShardTask) -> None:
+        super().__init__()
+        self.function = function
+        self.task = task
+
+    def run_inline(self) -> None:
+        if self.done():
+            return
+        try:
+            self.set_result(self.function(self.task))  # type: ignore[operator]
+        except BaseException as exc:
+            self.set_exception(exc)
+
+
+class InlineExecutor:
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+
+    def __enter__(self) -> InlineExecutor:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def submit(self, function: object, task: ShardTask) -> InlineFuture:
+        return InlineFuture(function, task)
+
+
+def wait_one_inline(
+    pending: set[InlineFuture],
+    *,
+    timeout: float,
+    return_when: str,
+) -> tuple[set[InlineFuture], set[InlineFuture]]:
+    del timeout, return_when
+    future = min(pending, key=lambda item: item.task.shard.index)
+    future.run_inline()
+    return {future}, pending - {future}
 
 
 def non_all_training_config(
@@ -214,15 +335,18 @@ class PolicySuiteParallelTest(unittest.TestCase):
                 self.run_parallel_suite(config_path, progress_log_seconds=60.0)
 
             lines = stream.getvalue().splitlines()
-            progress_lines = [line for line in lines if "completed_videos=" in line]
+            progress_pattern = re.compile(
+                r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{4} - (\d+)/(\d+)$"
+            )
+            progress_lines = [line for line in lines if progress_pattern.fullmatch(line)]
             self.assertGreaterEqual(len(progress_lines), 2)
             self.assertRegex(
                 progress_lines[0],
-                r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{4} - completed_videos=0/6$",
+                r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{4} - 0/6$",
             )
             counts = []
             for line in progress_lines:
-                match = re.search(r"completed_videos=(\d+)/(\d+)", line)
+                match = progress_pattern.fullmatch(line)
                 self.assertIsNotNone(match)
                 assert match is not None
                 counts.append(int(match.group(1)))
@@ -230,11 +354,84 @@ class PolicySuiteParallelTest(unittest.TestCase):
             self.assertEqual(counts[0], 0)
             self.assertEqual(counts[-1], 6)
             self.assertEqual(counts, sorted(counts))
-            last_progress_index = max(index for index, line in enumerate(lines) if "completed_videos=" in line)
+            self.assertNotIn("completed_videos=", stream.getvalue())
+            last_progress_index = max(index for index, line in enumerate(lines) if progress_pattern.fullmatch(line))
             for phrase in ("validation phase started", "merge phase started", "publish phase started", "complete phase finished"):
                 phase_index = next(index for index, line in enumerate(lines) if phrase in line)
                 self.assertGreater(phase_index, last_progress_index)
             self.assertGreater(stream.flush_count, 0)
+
+    def test_main_counter_read_failure_preserves_monotonic_progress_and_suite_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (2, 2))
+            serial_config_path = root / "serial.json"
+            parallel_config_path = root / "parallel.json"
+            output_dir = root / "parallel"
+            serial_config_path.write_text(
+                json.dumps(non_all_training_config(manifest_path, image_root, root / "serial")),
+                encoding="utf-8",
+            )
+            parallel_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        output_dir,
+                        parallel_workers=2,
+                        expected_video_count=2,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            serial_output = self.run_serial_suite(serial_config_path)
+            manager = InjectedManager()
+            context = InjectedContext(manager)
+            validation_calls = 0
+            original_validate = parallel_module._validate_worker_outputs
+
+            def validate_before_publication(*args: object, **kwargs: object) -> None:
+                nonlocal validation_calls
+                validation_calls += 1
+                self.assertFalse(output_dir.exists())
+                original_validate(*args, **kwargs)  # type: ignore[arg-type]
+
+            stream = FlushCountingStringIO()
+            with (
+                contextlib.redirect_stdout(stream),
+                patch("keyframe.policy_suite_parallel.multiprocessing.get_context", return_value=context),
+                patch("keyframe.policy_suite_parallel.ProcessPoolExecutor", InlineExecutor),
+                patch("keyframe.policy_suite_parallel.wait", wait_one_inline),
+                patch("keyframe.policy_suite_parallel._validate_worker_outputs", validate_before_publication),
+            ):
+                parallel_output = self.run_parallel_suite(parallel_config_path, progress_log_seconds=60.0)
+
+            self.assertEqual(parallel_output, output_dir)
+            self.assertEqual(validation_calls, 1)
+            self.assertEqual(manager.shutdown_count, 1)
+            self.assertEqual(len(manager.counters), 2)
+            self.assertEqual([counter.write_attempts for counter in manager.counters], [1, 1])
+            warning_lines = [
+                line for line in stream.getvalue().splitlines() if "main progress telemetry disabled" in line
+            ]
+            self.assertEqual(len(warning_lines), 1)
+            self.assertIn("retaining 1/2", warning_lines[0])
+            progress_pattern = re.compile(
+                r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{4} - (\d+)/2$"
+            )
+            counts = [
+                int(match.group(1))
+                for line in stream.getvalue().splitlines()
+                if (match := progress_pattern.fullmatch(line)) is not None
+            ]
+            self.assertEqual(counts, [0, 1, 1, 2])
+            self.assertNotIn("completed_videos=", stream.getvalue())
+            for policy_id in FROZEN_NON_ALL_FRAMES_POLICY_IDS:
+                self.assertEqual(
+                    (parallel_output / f"{policy_id}.jsonl").read_bytes(),
+                    (serial_output / f"{policy_id}.jsonl").read_bytes(),
+                )
+            self.assertEqual(list(root.glob(".parallel.parallel-staging-*")), [])
 
     def test_parallel_progress_log_seconds_validation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -337,6 +534,61 @@ class PolicySuiteParallelTest(unittest.TestCase):
             self.assertEqual(counter.value, 1)
             self.assertFalse((shard_root / "shard-00").exists())
             self.assertEqual(list(shard_root.glob(".shard-00.staging-*")), [])
+
+    def test_worker_counter_read_and_write_failures_warn_once_without_changing_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (2, 2, 2))
+            config_path = root / "parallel.json"
+            config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "unused",
+                        parallel_workers=1,
+                        expected_video_count=3,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            config = load_suite_config(config_path)
+            spans = _validate_manifest_layout(
+                ManifestAdapter(manifest_path, image_root, dataset="imagenet_vid", split="train")
+            )
+            shard = VideoShard(index=0, spans=spans)
+            baseline_root = root / "baseline-shards"
+            baseline_root.mkdir()
+            baseline = _run_shard(ShardTask(config, shard, baseline_root, TEST_GIT_COMMIT))
+            baseline_files = {
+                path.name: path.read_bytes() for path in baseline.output_dir.iterdir() if path.is_file()
+            }
+
+            for failure_name, counter in (
+                ("read", FailingReadCounter()),
+                ("write", FailingWriteCounter()),
+            ):
+                with self.subTest(failure=failure_name):
+                    shard_root = root / f"{failure_name}-failure-shards"
+                    shard_root.mkdir()
+                    stream = FlushCountingStringIO()
+                    with contextlib.redirect_stdout(stream):
+                        result = _run_shard(ShardTask(config, shard, shard_root, TEST_GIT_COMMIT, counter))
+
+                    warning_lines = [
+                        line
+                        for line in stream.getvalue().splitlines()
+                        if "worker progress telemetry disabled for shard 0" in line
+                    ]
+                    self.assertEqual(len(warning_lines), 1)
+                    self.assertIn(f"injected counter {failure_name} failure", warning_lines[0])
+                    self.assertEqual(counter.read_attempts, 1)
+                    self.assertEqual(counter.write_attempts, int(failure_name == "write"))
+                    self.assertEqual(
+                        {path.name: path.read_bytes() for path in result.output_dir.iterdir() if path.is_file()},
+                        baseline_files,
+                    )
+                    self.assertEqual(list(shard_root.glob(".shard-00.staging-*")), [])
 
     def test_parallel_rejects_collisions_and_serial_misuse(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

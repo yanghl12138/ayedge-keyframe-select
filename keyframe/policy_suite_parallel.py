@@ -223,18 +223,63 @@ def _validate_progress_log_seconds(progress_log_seconds: float) -> float:
     return value
 
 
-def _mark_completed_video(counter: Any | None) -> None:
+def _mark_completed_video(counter: Any | None, shard_index: int) -> bool:
     if counter is None:
+        return False
+    try:
+        counter.value = int(counter.value) + 1
+    except Exception as exc:
+        _progress_logger().warning(
+            "worker progress telemetry disabled for shard %d after counter update failure: %s",
+            shard_index,
+            exc,
+        )
+        return False
+    return True
+
+
+@dataclass
+class _CompletedVideoTelemetry:
+    counters: tuple[Any, ...]
+    source_video_count: int
+    last_known_total: int = 0
+    read_disabled: bool = False
+    warning_emitted: bool = False
+
+    def total(self, logger: logging.Logger) -> int:
+        if self.read_disabled:
+            return self.last_known_total
+        try:
+            observed_total = sum(int(counter.value) for counter in self.counters)
+        except Exception as exc:
+            self.read_disabled = True
+            if not self.warning_emitted:
+                logger.warning(
+                    "main progress telemetry disabled after counter read failure; retaining %d/%d: %s",
+                    self.last_known_total,
+                    self.source_video_count,
+                    exc,
+                )
+                self.warning_emitted = True
+            return self.last_known_total
+        self.last_known_total = max(
+            self.last_known_total,
+            min(self.source_video_count, observed_total),
+        )
+        return self.last_known_total
+
+
+def _shutdown_progress_manager(manager: Any | None, logger: logging.Logger) -> None:
+    if manager is None:
         return
-    counter.value = int(counter.value) + 1
-
-
-def _completed_video_total(counters: Iterable[Any], source_video_count: int) -> int:
-    return min(source_video_count, sum(int(counter.value) for counter in counters))
+    try:
+        manager.shutdown()
+    except Exception as exc:
+        logger.warning("progress telemetry Manager shutdown failed; continuing: %s", exc)
 
 
 def _log_completed_videos(logger: logging.Logger, completed: int, source_video_count: int) -> None:
-    logger.info("completed_videos=%d/%d", completed, source_video_count)
+    logger.info("%d/%d", completed, source_video_count)
 
 
 def _shard_video_digest(shard: VideoShard) -> str:
@@ -307,6 +352,7 @@ def _run_shard(task: ShardTask) -> ShardResult:
         stats = [PolicyOutputStats(spec=spec, run_id=None) for spec in task.config.policies]
         for spec in task.config.policies:
             handles.append((stage_dir / f"{spec.policy_id}.jsonl").open("w", encoding="utf-8"))
+        completed_video_counter = task.completed_video_counter
         span_iter = iter(task.shard.spans)
         current_span: VideoSpan | None = next(span_iter)
         current_span_rows = 0
@@ -331,7 +377,11 @@ def _run_shard(task: ShardTask) -> ShardResult:
                     stats[index].run_id = str(row["run_id"])
             current_span_rows += 1
             if current_span_rows == current_span.frame_count:
-                _mark_completed_video(task.completed_video_counter)
+                if completed_video_counter is not None and not _mark_completed_video(
+                    completed_video_counter,
+                    task.shard.index,
+                ):
+                    completed_video_counter = None
                 current_span = next(span_iter, None)
                 current_span_rows = 0
             elif current_span_rows > current_span.frame_count:
@@ -589,12 +639,26 @@ def run_parallel_suite(
         results: dict[int, ShardResult] = {}
         _cap_worker_threads()
         context = multiprocessing.get_context("spawn")
-        with context.Manager() as manager:
-            completed_video_counters = [manager.Value("i", 0) for _ in shards]
+        manager: Any | None = None
+        completed_video_counters: tuple[Any | None, ...]
+        try:
+            manager = context.Manager()
+            completed_video_counters = tuple(manager.Value("i", 0) for _ in shards)
+        except Exception as exc:
+            logger.warning("progress telemetry Manager setup failed; continuing without shared counters: %s", exc)
+            _shutdown_progress_manager(manager, logger)
+            manager = None
+            completed_video_counters = tuple(None for _ in shards)
+        try:
             tasks = [
                 ShardTask(config, shard, shard_root, launch_git_commit, completed_video_counters[shard.index])
                 for shard in shards
             ]
+            telemetry = _CompletedVideoTelemetry(
+                counters=tuple(counter for counter in completed_video_counters if counter is not None),
+                source_video_count=source_video_count,
+                read_disabled=manager is None,
+            )
             _log_completed_videos(logger, 0, source_video_count)
             next_progress_log = time.monotonic() + progress_interval
             with ProcessPoolExecutor(max_workers=resolved_worker_count, mp_context=context) as executor:
@@ -606,7 +670,7 @@ def run_parallel_suite(
                     if not done:
                         _log_completed_videos(
                             logger,
-                            _completed_video_total(completed_video_counters, source_video_count),
+                            telemetry.total(logger),
                             source_video_count,
                         )
                         next_progress_log = time.monotonic() + progress_interval
@@ -618,11 +682,13 @@ def run_parallel_suite(
                         results[result.index] = result
                         _log_completed_videos(
                             logger,
-                            _completed_video_total(completed_video_counters, source_video_count),
+                            telemetry.total(logger),
                             source_video_count,
                         )
                         next_progress_log = time.monotonic() + progress_interval
-            _log_completed_videos(logger, source_video_count, source_video_count)
+        finally:
+            _shutdown_progress_manager(manager, logger)
+        _log_completed_videos(logger, source_video_count, source_video_count)
         logger.info("validation phase started")
         _validate_worker_outputs(config, shards, shard_root, results, adapter.manifest_sha256, launch_git_commit)
         logger.info("merge phase started")
