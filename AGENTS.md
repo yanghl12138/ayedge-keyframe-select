@@ -117,3 +117,17 @@ frozen nine non-All-Frames policies, 1,122,397 source rows, and 3,862 source
 videos. Render and preflight before an authorized external screen launch; do
 not reuse or overwrite any `parallel_20260716` log, output, hidden staging
 directory, or screen session.
+
+### P35 VID Parallel R1 Namespace
+
+The first parallel namespace is consumed by the non-defective but incorrectly
+monitored launch. Its logs, any output or hidden staging evidence, the
+cancelled serial VID retry logs, and accepted UA retry output remain immutable.
+The provenance-distinct replacement is `parallel_r1_20260716`: use only
+`scripts/run_p35_training_calibration_vid_parallel_r1_20260716.sh` with
+`configs/imagenet_vid_train_p35_training_calibration_parallel_r1_20260716_policy_suite.json`.
+It requires `--expected-launch-commit <HEAD>`, eight workers, seed 42, the
+frozen nine non-All-Frames policies, and the exact VID manifest hash, row, and
+video identities. Render and preflight before an authorized external screen
+launch; do not launch from this preparation commit until independent read-only
+review accepts it.

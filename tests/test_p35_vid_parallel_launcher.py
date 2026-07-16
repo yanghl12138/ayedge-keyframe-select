@@ -14,6 +14,9 @@ PARALLEL_ID = "parallel_20260716"
 LAUNCHER = REPO_ROOT / "scripts" / "run_p35_training_calibration_vid_parallel_20260716.sh"
 CONFIG = REPO_ROOT / "configs" / f"imagenet_vid_train_p35_training_calibration_{PARALLEL_ID}_policy_suite.json"
 SERIAL_RETRY_CONFIG = REPO_ROOT / "configs" / "imagenet_vid_train_p35_training_calibration_retry_20260716_policy_suite.json"
+PARALLEL_R1_ID = "parallel_r1_20260716"
+R1_LAUNCHER = REPO_ROOT / "scripts" / f"run_p35_training_calibration_vid_{PARALLEL_R1_ID}.sh"
+R1_CONFIG = REPO_ROOT / "configs" / f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R1_ID}_policy_suite.json"
 
 
 class P35VIDParallelLauncherTest(unittest.TestCase):
@@ -118,6 +121,41 @@ class P35VIDParallelLauncherTest(unittest.TestCase):
         self.assertIn("refusing old VID output collision", source)
         self.assertIn("keyframe.policy_suite_parallel_cli", source)
         self.assertIn("launcher_exit_code=%s", source)
+
+    def test_r1_config_and_launcher_are_exact_but_provenance_distinct(self) -> None:
+        parallel = json.loads(CONFIG.read_text(encoding="utf-8"))
+        r1 = json.loads(R1_CONFIG.read_text(encoding="utf-8"))
+        for field in (
+            "manifest", "image_root", "dataset", "split", "seed", "expected_manifest_sha256",
+            "expected_row_count", "expected_video_count", "parallel_workers", "policies",
+        ):
+            self.assertEqual(r1[field], parallel[field])
+        self.assertEqual(r1["suite_id"], f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R1_ID}")
+        self.assertEqual(r1["output_dir"], f"outputs/{r1['suite_id']}")
+
+        source = R1_LAUNCHER.read_text(encoding="utf-8")
+        self.assertIn('parallel_id="parallel_r1_20260716"', source)
+        self.assertIn("p35_training_calibration_imagenet_vid_parallel_20260716.log", source)
+        self.assertIn("p35_training_calibration_imagenet_vid_parallel_20260716.screen.log", source)
+        self.assertIn("p35_training_calibration_policy_suites_retry_20260716.log", source)
+        self.assertIn("ua_detrac_dev_train_p35_training_calibration_retry_20260716", source)
+        self.assertIn("require_distinct_from_preserved_evidence", source)
+        self.assertIn("refusing parallel VID R1 evidence collision", source)
+        self.assertIn('keyframe.policy_suite_parallel_cli --config "$config_path" --workers 8', source)
+
+    def test_r1_launcher_rejects_aliases_to_preserved_evidence(self) -> None:
+        for body in (
+            'log_path="$consumed_parallel_log_path"; require_distinct_from_preserved_evidence /tmp/new-output',
+            'require_distinct_from_preserved_evidence "$accepted_ua_retry_output"',
+        ):
+            result = subprocess.run(
+                ["bash", "-c", f'source "$1"; {body}', "test", str(R1_LAUNCHER)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("parallel VID R1 evidence collision", result.stderr)
 
 
 if __name__ == "__main__":
