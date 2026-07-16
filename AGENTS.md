@@ -85,3 +85,15 @@ output directory and records source manifest, config, output, and Git
 provenance. Do not reuse its outputs as validation accuracy evidence.
 
 If data paths are not aligned with the repo root, update the script paths or add symlinks before running.
+
+### P35 Retry Namespace
+
+The failed first calibration evidence remains immutable at
+`logs/p35_training_calibration_policy_suites.log` and
+`outputs/.ua_detrac_dev_train_p35_training_calibration.staging-2b9ee0cc2ef3403eb9bc18e60bda64fa`.
+The provenance-distinct retry is `retry_20260716`: use only
+`scripts/run_p35_training_calibration_policy_suites_retry_20260716.sh` and its
+two matching configs. It requires `--expected-launch-commit <HEAD>` and refuses
+old accepted-output or retry-namespace collisions. Render and preflight it
+before an authorized external screen launch; do not delete, move, or modify
+the first log or staging directory.
