@@ -61,6 +61,8 @@ class SuiteConfig:
     source_config_sha256: str
     expected_manifest_sha256: str | None
     expected_row_count: int | None
+    expected_video_count: int | None
+    parallel_workers: int | None
 
 
 @dataclass
@@ -160,6 +162,8 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
         "policies",
         "expected_manifest_sha256",
         "expected_row_count",
+        "expected_video_count",
+        "parallel_workers",
     }
     unknown_keys = set(config) - expected_keys
     if unknown_keys:
@@ -194,6 +198,16 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
         not isinstance(expected_row_count, int) or isinstance(expected_row_count, bool) or expected_row_count < 0
     ):
         raise ValueError("suite config expected_row_count must be a non-negative integer")
+    expected_video_count = config.get("expected_video_count")
+    if expected_video_count is not None and (
+        not isinstance(expected_video_count, int) or isinstance(expected_video_count, bool) or expected_video_count < 0
+    ):
+        raise ValueError("suite config expected_video_count must be a non-negative integer")
+    parallel_workers = config.get("parallel_workers")
+    if parallel_workers is not None and (
+        not isinstance(parallel_workers, int) or isinstance(parallel_workers, bool) or parallel_workers < 1
+    ):
+        raise ValueError("suite config parallel_workers must be a positive integer")
     return SuiteConfig(
         suite_id=_require_string(config, "suite_id"),
         manifest=Path(_require_string(config, "manifest")),
@@ -207,6 +221,8 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
         source_config_sha256=sha256_file(config_path),
         expected_manifest_sha256=expected_manifest_sha256,
         expected_row_count=expected_row_count,
+        expected_video_count=expected_video_count,
+        parallel_workers=parallel_workers,
     )
 
 
@@ -266,6 +282,8 @@ def _summary(
     stage_dir: Path,
     manifest_sha256: str,
     launch_git_commit: str,
+    *,
+    source_video_count: int | None = None,
 ) -> dict[str, Any]:
     policy_summaries = []
     for item in stats:
@@ -292,6 +310,8 @@ def _summary(
         "expected_source_manifest_sha256": config.expected_manifest_sha256,
         "source_row_count": stats[0].row_count if stats else 0,
         "expected_source_row_count": config.expected_row_count,
+        "source_video_count": source_video_count,
+        "expected_source_video_count": config.expected_video_count,
         "source_config": str(config.source_config_path),
         "source_config_sha256": config.source_config_sha256,
         "git_commit": launch_git_commit,
@@ -313,6 +333,8 @@ def _summary(
 
 def run_suite(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
     """Generate and atomically publish all frozen policy decision manifests."""
+    if config.parallel_workers is not None:
+        raise ValueError("parallel suite configs must be run with keyframe.policy_suite_parallel_cli")
     launch_git_commit = capture_launch_git_commit()
     target_dir = (output_dir or config.output_dir).resolve()
     if target_dir.exists():

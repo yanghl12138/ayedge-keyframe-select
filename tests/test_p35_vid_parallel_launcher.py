@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+
+from keyframe.policy_suite import FROZEN_NON_ALL_FRAMES_POLICY_IDS, load_suite_config
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PARALLEL_ID = "parallel_20260716"
+LAUNCHER = REPO_ROOT / "scripts" / "run_p35_training_calibration_vid_parallel_20260716.sh"
+CONFIG = REPO_ROOT / "configs" / f"imagenet_vid_train_p35_training_calibration_{PARALLEL_ID}_policy_suite.json"
+SERIAL_RETRY_CONFIG = REPO_ROOT / "configs" / "imagenet_vid_train_p35_training_calibration_retry_20260716_policy_suite.json"
+
+
+class P35VIDParallelLauncherTest(unittest.TestCase):
+    def run_launcher_function(self, function: str, *, sty: str | None) -> subprocess.CompletedProcess[str]:
+        environment = os.environ.copy()
+        if sty is None:
+            environment.pop("STY", None)
+        else:
+            environment["STY"] = sty
+        return subprocess.run(
+            ["bash", "-c", 'source "$1"; "$2"', "test", str(LAUNCHER), function],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+
+    def test_parallel_config_preserves_vid_contract_with_parallel_gates(self) -> None:
+        config = load_suite_config(CONFIG)
+        self.assertEqual(config.suite_id, f"imagenet_vid_train_p35_training_calibration_{PARALLEL_ID}")
+        self.assertEqual((config.dataset, config.split), ("imagenet_vid", "train"))
+        self.assertEqual(config.seed, 42)
+        self.assertEqual(config.expected_row_count, 1122397)
+        self.assertEqual(config.expected_video_count, 3862)
+        self.assertEqual(config.parallel_workers, 8)
+        self.assertEqual(tuple(spec.policy_id for spec in config.policies), FROZEN_NON_ALL_FRAMES_POLICY_IDS)
+        self.assertEqual(config.output_dir.name, config.suite_id)
+
+    def test_parallel_config_is_provenance_distinct_from_serial_retry(self) -> None:
+        parallel = json.loads(CONFIG.read_text(encoding="utf-8"))
+        serial_retry = json.loads(SERIAL_RETRY_CONFIG.read_text(encoding="utf-8"))
+        for field in ("manifest", "image_root", "dataset", "split", "seed", "expected_manifest_sha256", "expected_row_count", "policies"):
+            self.assertEqual(parallel[field], serial_retry[field])
+        self.assertEqual(parallel["parallel_workers"], 8)
+        self.assertEqual(parallel["expected_video_count"], 3862)
+        self.assertNotEqual(parallel["suite_id"], serial_retry["suite_id"])
+        self.assertNotEqual(parallel["output_dir"], serial_retry["output_dir"])
+
+    def test_screen_command_requires_and_embeds_the_bound_commit(self) -> None:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        result = subprocess.run(
+            [str(LAUNCHER), "--print-screen-command", "--expected-launch-commit", commit],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn(f"p35_kcal_vid_{PARALLEL_ID}", result.stdout)
+        self.assertIn("screen -L -Logfile", result.stdout)
+        self.assertIn(f"p35_training_calibration_imagenet_vid_{PARALLEL_ID}.screen.log", result.stdout)
+        self.assertIn("--run-foreground --expected-launch-commit", result.stdout)
+        self.assertIn(commit, result.stdout)
+
+    def test_foreground_accepts_only_its_own_screen_suffix(self) -> None:
+        accepted = self.run_launcher_function("require_foreground_screen", sty=f"12345.p35_kcal_vid_{PARALLEL_ID}")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+        wrong = self.run_launcher_function("require_foreground_screen", sty="12345.some_other_screen")
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("outside expected screen", wrong.stderr)
+
+        missing = self.run_launcher_function("require_foreground_screen", sty=None)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("found <unset>", missing.stderr)
+
+    def test_external_context_rejects_an_existing_parallel_screen(self) -> None:
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; parallel_screen_exists() { return 0; }; require_no_parallel_screen',
+                "test",
+                str(LAUNCHER),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing parallel VID screen session", result.stderr)
+
+    def test_launcher_rejects_missing_or_nonmatching_launch_commit(self) -> None:
+        missing = subprocess.run([str(LAUNCHER), "--print-screen-command"], cwd=REPO_ROOT, capture_output=True, text=True)
+        self.assertEqual(missing.returncode, 2)
+        mismatch = subprocess.run(
+            [str(LAUNCHER), "--print-screen-command", "--expected-launch-commit", "0" * 40],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("unexpected commit", mismatch.stderr)
+
+    def test_launcher_preserves_serial_retry_evidence_and_checks_parallel_namespace(self) -> None:
+        source = LAUNCHER.read_text(encoding="utf-8")
+        self.assertIn("p35_training_calibration_policy_suites_retry_20260716.log", source)
+        self.assertIn("p35_training_calibration_policy_suites_retry_20260716.screen.log", source)
+        self.assertIn("ua_detrac_dev_train_p35_training_calibration_retry_20260716", source)
+        self.assertIn('"$repo_root/outputs"/.*"$parallel_id"*', source)
+        self.assertIn("refusing old VID output collision", source)
+        self.assertIn("keyframe.policy_suite_parallel_cli", source)
+        self.assertIn("launcher_exit_code=%s", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

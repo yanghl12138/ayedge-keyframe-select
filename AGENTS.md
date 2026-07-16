@@ -102,3 +102,18 @@ requires that exact screen name in `STY`. Render and preflight before an
 authorized external screen launch; do not delete, move, or modify the first
 log, staging directory, or the recorded failed retry evidence at commit
 `1c46002085aa260336c1a89b3bec7654a567e22e`.
+
+### P35 VID Parallel Namespace
+
+The accepted UA-DETRAC retry output remains in
+`outputs/ua_detrac_dev_train_p35_training_calibration_retry_20260716`. The
+cancelled serial ImageNet VID retry log/screen log remain preserved under the
+`retry_20260716` names. The replacement ImageNet VID training-calibration path
+is `parallel_20260716`: use only
+`scripts/run_p35_training_calibration_vid_parallel_20260716.sh` with
+`configs/imagenet_vid_train_p35_training_calibration_parallel_20260716_policy_suite.json`.
+It requires `--expected-launch-commit <HEAD>`, eight complete-video shards, the
+frozen nine non-All-Frames policies, 1,122,397 source rows, and 3,862 source
+videos. Render and preflight before an authorized external screen launch; do
+not reuse or overwrite any `parallel_20260716` log, output, hidden staging
+directory, or screen session.

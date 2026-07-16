@@ -238,16 +238,40 @@ class ManifestAdapter:
         *,
         dataset: str | None = None,
         split: str | None = None,
+        start_line: int = 0,
+        stop_line: int | None = None,
     ):
+        if start_line < 0:
+            raise ValueError("manifest start_line must be non-negative")
+        if stop_line is not None and stop_line < start_line:
+            raise ValueError("manifest stop_line must be greater than or equal to start_line")
         self.manifest_path = manifest_path
         self.image_root = image_root
         self.dataset = dataset
         self.split = split
+        self.start_line = start_line
+        self.stop_line = stop_line
         self.manifest_sha256 = sha256_file(manifest_path)
 
     def iter_packets(self) -> Iterator[FramePacket]:
+        for line_number, metadata in self._iter_metadata_with_line_numbers():
+            frame = cv2.imread(metadata.source_path)
+            if frame is None:
+                raise ValueError(f"cannot read manifest image on line {line_number}: {metadata.source_path}")
+            yield FramePacket(frame=frame, metadata=metadata)
+
+    def iter_metadata(self) -> Iterator[FrameMetadata]:
+        for _, metadata in self._iter_metadata_with_line_numbers():
+            yield metadata
+
+    def _iter_metadata_with_line_numbers(self) -> Iterator[tuple[int, FrameMetadata]]:
         with self.manifest_path.open(encoding="utf-8") as handle:
-            for line_number, raw_line in enumerate(handle, start=1):
+            for line_index, raw_line in enumerate(handle):
+                if line_index < self.start_line:
+                    continue
+                if self.stop_line is not None and line_index >= self.stop_line:
+                    return
+                line_number = line_index + 1
                 if not raw_line.strip():
                     raise ValueError(f"blank JSONL record on manifest line {line_number}")
                 try:
@@ -260,14 +284,13 @@ class ManifestAdapter:
                 if not isinstance(file_name, str):
                     raise ValueError(f"manifest line {line_number} has no string file_name")
                 source_path = self.image_root / file_name
-                frame = cv2.imread(str(source_path))
-                if frame is None:
-                    raise ValueError(f"cannot read manifest image on line {line_number}: {source_path}")
-                metadata = FrameMetadata.from_manifest(
-                    row,
-                    source_path,
-                    manifest_sha256=self.manifest_sha256,
-                    dataset=self.dataset,
-                    split=self.split,
+                yield (
+                    line_number,
+                    FrameMetadata.from_manifest(
+                        row,
+                        source_path,
+                        manifest_sha256=self.manifest_sha256,
+                        dataset=self.dataset,
+                        split=self.split,
+                    ),
                 )
-                yield FramePacket(frame=frame, metadata=metadata)
