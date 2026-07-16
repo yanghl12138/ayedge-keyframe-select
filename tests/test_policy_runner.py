@@ -15,7 +15,14 @@ from generate_keyframe_list import write_selected_frame_lists
 from keyframe.input_adapter import FrameMetadata, FramePacket, ManifestAdapter, sha256_file
 from keyframe.policy_cli import main as policy_cli_main
 from keyframe.policy_runner import PolicySpec, iter_policy_rows, run_policy
-from keyframe.policy_suite import FROZEN_POLICY_IDS, SuiteConfig, SuiteDecisionEngine, load_suite_config, run_suite
+from keyframe.policy_suite import (
+    FROZEN_NON_ALL_FRAMES_POLICY_IDS,
+    FROZEN_POLICY_IDS,
+    SuiteConfig,
+    SuiteDecisionEngine,
+    load_suite_config,
+    run_suite,
+)
 
 
 MANIFEST_SHA256 = "a" * 64
@@ -404,7 +411,7 @@ class PolicySuiteTest(unittest.TestCase):
                 run_suite_with_clean_git(load_suite_config(config_path))
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
 
-    def test_config_accepts_only_frozen_production_pairs(self) -> None:
+    def test_config_accepts_only_frozen_suite_pairs_and_policy_sets(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             manifest_path, image_root = write_ua_fixture(root)
@@ -417,11 +424,35 @@ class PolicySuiteTest(unittest.TestCase):
                 loaded = load_suite_config(config_path)
                 self.assertEqual((loaded.dataset, loaded.split), (dataset, split))
 
+            calibration_config = frozen_suite_config(
+                manifest_path,
+                image_root,
+                root / "calibration-output",
+                dataset="ua_detrac",
+                split="dev_train",
+            )
+            calibration_config["policies"] = calibration_config["policies"][1:]
+            config_path.write_text(json.dumps(calibration_config), encoding="utf-8")
+            loaded = load_suite_config(config_path)
+            self.assertEqual(tuple(spec.policy_id for spec in loaded.policies), FROZEN_NON_ALL_FRAMES_POLICY_IDS)
+            self.assertEqual(FROZEN_POLICY_IDS[1:], FROZEN_NON_ALL_FRAMES_POLICY_IDS)
+
+            calibration_config["dataset"] = "imagenet_vid"
+            calibration_config["split"] = "train"
+            config_path.write_text(json.dumps(calibration_config), encoding="utf-8")
+            loaded = load_suite_config(config_path)
+            self.assertEqual((loaded.dataset, loaded.split), ("imagenet_vid", "train"))
+
+            calibration_config["split"] = "val"
+            config_path.write_text(json.dumps(calibration_config), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not allowed"):
+                load_suite_config(config_path)
+
             config_path.write_text(
                 json.dumps(frozen_suite_config(manifest_path, image_root, root / "output", dataset="ua_detrac", split="val")),
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ValueError, "dataset/split"):
+            with self.assertRaisesRegex(ValueError, "not allowed"):
                 load_suite_config(config_path)
 
     def test_expected_manifest_hash_and_row_count_fail_closed(self) -> None:

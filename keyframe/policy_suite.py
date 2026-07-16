@@ -28,7 +28,10 @@ from .policy_runner import (
 
 SUITE_SCHEMA_VERSION = "aye-edge-keyframe-suite-v1"
 SUITE_CONFIG_SCHEMA_VERSION = "aye-edge-keyframe-suite-config-v1"
-PRODUCTION_DATASET_SPLITS = frozenset((("ua_detrac", "dev_val"), ("imagenet_vid", "val")))
+VALIDATION_SUITE_DATASET_SPLITS = frozenset((("ua_detrac", "dev_val"), ("imagenet_vid", "val")))
+TRAINING_CALIBRATION_SUITE_DATASET_SPLITS = frozenset(
+    (("ua_detrac", "dev_train"), ("imagenet_vid", "train"))
+)
 
 
 def frozen_policy_specs() -> tuple[PolicySpec, ...]:
@@ -41,6 +44,7 @@ def frozen_policy_specs() -> tuple[PolicySpec, ...]:
 
 
 FROZEN_POLICY_IDS = tuple(spec.policy_id for spec in frozen_policy_specs())
+FROZEN_NON_ALL_FRAMES_POLICY_IDS = FROZEN_POLICY_IDS[1:]
 
 
 @dataclass(frozen=True)
@@ -130,13 +134,17 @@ def _parse_policies(raw_policies: Any) -> tuple[PolicySpec, ...]:
             specs.append(PolicySpec(family, None if value is None else float(value)))
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid suite config policy {index}: {exc}") from exc
-    if tuple(spec.policy_id for spec in specs) != FROZEN_POLICY_IDS:
-        raise ValueError(f"suite config policies must be exactly the frozen ordered set: {list(FROZEN_POLICY_IDS)}")
+    policy_ids = tuple(spec.policy_id for spec in specs)
+    if policy_ids not in (FROZEN_POLICY_IDS, FROZEN_NON_ALL_FRAMES_POLICY_IDS):
+        raise ValueError(
+            "suite config policies must be exactly one frozen ordered set: "
+            f"all policies {list(FROZEN_POLICY_IDS)} or non-All-Frames policies {list(FROZEN_NON_ALL_FRAMES_POLICY_IDS)}"
+        )
     return tuple(specs)
 
 
 def load_suite_config(config_path: Path) -> SuiteConfig:
-    """Load the complete frozen P13/P33 suite and validate its static contract."""
+    """Load a frozen policy suite and validate its static contract."""
     config = _read_config(config_path)
     if config.get("schema_version") != SUITE_CONFIG_SCHEMA_VERSION:
         raise ValueError(f"suite config schema_version must be {SUITE_CONFIG_SCHEMA_VERSION!r}")
@@ -159,10 +167,19 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
     seed = config.get("seed")
     if not isinstance(seed, int) or isinstance(seed, bool) or seed != SEED:
         raise ValueError(f"suite config seed must be the frozen value {SEED}")
+    policies = _parse_policies(config.get("policies"))
     dataset = _require_string(config, "dataset")
     split = _require_string(config, "split")
-    if (dataset, split) not in PRODUCTION_DATASET_SPLITS:
-        raise ValueError(f"suite config dataset/split must be one of {sorted(PRODUCTION_DATASET_SPLITS)}")
+    dataset_split = (dataset, split)
+    if tuple(spec.policy_id for spec in policies) == FROZEN_POLICY_IDS:
+        allowed_dataset_splits = VALIDATION_SUITE_DATASET_SPLITS
+    else:
+        allowed_dataset_splits = TRAINING_CALIBRATION_SUITE_DATASET_SPLITS
+    if dataset_split not in allowed_dataset_splits:
+        raise ValueError(
+            f"suite config dataset/split {dataset_split!r} is not allowed for the selected frozen policy set; "
+            f"expected one of {sorted(allowed_dataset_splits)}"
+        )
     expected_manifest_sha256 = config.get("expected_manifest_sha256")
     if expected_manifest_sha256 is not None:
         if (
@@ -185,7 +202,7 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
         split=split,
         output_dir=Path(_require_string(config, "output_dir")),
         seed=seed,
-        policies=_parse_policies(config.get("policies")),
+        policies=policies,
         source_config_path=config_path.resolve(),
         source_config_sha256=sha256_file(config_path),
         expected_manifest_sha256=expected_manifest_sha256,

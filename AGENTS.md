@@ -69,4 +69,19 @@ uv run python gather.py
 uv run python generate_keyframe_list.py
 ```
 
+## P35 Training-Calibration Suites
+
+P35 queue-feasibility calibration uses only the authoritative training manifests:
+
+- UA-DETRAC: `frames.dev_train.jsonl` with
+  `/home/yang/datasets/UA-DETRAC/DETRAC-Images/DETRAC-Images`
+- ImageNet VID: `frames.train.jsonl` with
+  `/home/yang/datasets/ILSVRC2015/Data/VID`
+
+The P35 configs contain the nine non-All-Frames frozen policies only. Use
+`scripts/run_p35_training_calibration_policy_suites.sh --print-screen-command`
+to obtain the named detached command. The launcher refuses an existing log or
+output directory and records source manifest, config, output, and Git
+provenance. Do not reuse its outputs as validation accuracy evidence.
+
 If data paths are not aligned with the repo root, update the script paths or add symlinks before running.
