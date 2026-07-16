@@ -94,6 +94,11 @@ The failed first calibration evidence remains immutable at
 The provenance-distinct retry is `retry_20260716`: use only
 `scripts/run_p35_training_calibration_policy_suites_retry_20260716.sh` and its
 two matching configs. It requires `--expected-launch-commit <HEAD>` and refuses
-old accepted-output or retry-namespace collisions. Render and preflight it
-before an authorized external screen launch; do not delete, move, or modify
-the first log or staging directory.
+old accepted-output or retry-namespace collisions. The rendered command uses
+`screen -L -Logfile` with
+`logs/p35_training_calibration_policy_suites_retry_20260716.screen.log`.
+External preflight rejects an existing named screen; foreground execution
+requires that exact screen name in `STY`. Render and preflight before an
+authorized external screen launch; do not delete, move, or modify the first
+log, staging directory, or the recorded failed retry evidence at commit
+`1c46002085aa260336c1a89b3bec7654a567e22e`.

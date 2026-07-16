@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import unittest
@@ -18,6 +19,20 @@ CONFIGS = (
 
 
 class P35RetryLauncherTest(unittest.TestCase):
+    def run_launcher_function(self, function: str, *, sty: str | None) -> subprocess.CompletedProcess[str]:
+        environment = os.environ.copy()
+        if sty is None:
+            environment.pop("STY", None)
+        else:
+            environment["STY"] = sty
+        return subprocess.run(
+            ["bash", "-c", 'source "$1"; "$2"', "test", str(LAUNCHER), function],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+
     def test_retry_configs_preserve_the_frozen_training_calibration_contract(self) -> None:
         expected = (
             ("ua_detrac", "dev_train", 66374),
@@ -54,8 +69,40 @@ class P35RetryLauncherTest(unittest.TestCase):
             text=True,
         )
         self.assertIn(f"p35_kcal_keyframe_suites_{RETRY_ID}", result.stdout)
+        self.assertIn("screen -L -Logfile", result.stdout)
+        self.assertIn(f"p35_training_calibration_policy_suites_{RETRY_ID}.screen.log", result.stdout)
         self.assertIn("--run-foreground --expected-launch-commit", result.stdout)
         self.assertIn(commit, result.stdout)
+
+    def test_foreground_accepts_only_its_own_screen_suffix(self) -> None:
+        accepted = self.run_launcher_function(
+            "require_foreground_screen", sty=f"12345.p35_kcal_keyframe_suites_{RETRY_ID}"
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+        wrong = self.run_launcher_function("require_foreground_screen", sty="12345.some_other_screen")
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("outside expected screen", wrong.stderr)
+
+        missing = self.run_launcher_function("require_foreground_screen", sty=None)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("found <unset>", missing.stderr)
+
+    def test_external_context_rejects_an_existing_retry_screen(self) -> None:
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; retry_screen_exists() { return 0; }; require_no_retry_screen',
+                "test",
+                str(LAUNCHER),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing retry screen session", result.stderr)
 
     def test_launcher_rejects_missing_or_nonmatching_launch_commit(self) -> None:
         missing = subprocess.run([str(LAUNCHER), "--print-screen-command"], cwd=REPO_ROOT, capture_output=True, text=True)
@@ -75,6 +122,8 @@ class P35RetryLauncherTest(unittest.TestCase):
         self.assertIn(".ua_detrac_dev_train_p35_training_calibration.staging-2b9ee0cc2ef3403eb9bc18e60bda64fa", source)
         self.assertIn('"$repo_root/outputs"/.*"$retry_id"*', source)
         self.assertIn("old accepted-output collision", source)
+        self.assertIn("failed_retry_launch_commit=\"1c46002085aa260336c1a89b3bec7654a567e22e\"", source)
+        self.assertIn("launcher_exit_code=%s", source)
 
 
 if __name__ == "__main__":
