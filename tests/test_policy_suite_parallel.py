@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,10 +14,33 @@ import numpy as np
 
 from keyframe.input_adapter import ManifestAdapter, sha256_file
 from keyframe.policy_suite import FROZEN_NON_ALL_FRAMES_POLICY_IDS, load_suite_config, run_suite
-from keyframe.policy_suite_parallel import _validate_manifest_layout, partition_video_spans, run_parallel_suite
+from keyframe.policy_suite_parallel import (
+    ShardTask,
+    VideoShard,
+    _run_shard,
+    _validate_manifest_layout,
+    partition_video_spans,
+    run_parallel_suite,
+)
+from keyframe.policy_suite_parallel_cli import parse_args
 
 
 TEST_GIT_COMMIT = "4" * 40
+
+
+class FlushCountingStringIO(io.StringIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self.flush_count = 0
+
+    def flush(self) -> None:
+        self.flush_count += 1
+        super().flush()
+
+
+class Counter:
+    def __init__(self) -> None:
+        self.value = 0
 
 
 def non_all_training_config(
@@ -109,10 +135,10 @@ class PolicySuiteParallelTest(unittest.TestCase):
         with patch("keyframe.policy_suite.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
             return run_suite(config)
 
-    def run_parallel_suite(self, config_path: Path) -> Path:
+    def run_parallel_suite(self, config_path: Path, *, progress_log_seconds: float = 30.0) -> Path:
         config = load_suite_config(config_path)
         with patch("keyframe.policy_suite_parallel.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
-            return run_parallel_suite(config)
+            return run_parallel_suite(config, progress_log_seconds=progress_log_seconds)
 
     def test_parallel_suite_matches_serial_ordered_rows_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -165,6 +191,79 @@ class PolicySuiteParallelTest(unittest.TestCase):
             self.assertTrue(all(item["output_sha256"] == sha256_file(parallel_output / item["output_file"]) for item in summary["policies"]))
             self.assertEqual(list(root.glob(".parallel.parallel-staging-*")), [])
 
+    def test_parallel_logs_timestamped_monotonic_video_progress_and_phases(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (4, 2, 5, 3, 6, 1))
+            config_path = root / "parallel.json"
+            config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "parallel",
+                        parallel_workers=3,
+                        expected_video_count=6,
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            stream = FlushCountingStringIO()
+            with contextlib.redirect_stdout(stream):
+                self.run_parallel_suite(config_path, progress_log_seconds=60.0)
+
+            lines = stream.getvalue().splitlines()
+            progress_lines = [line for line in lines if "completed_videos=" in line]
+            self.assertGreaterEqual(len(progress_lines), 2)
+            self.assertRegex(
+                progress_lines[0],
+                r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{4} - completed_videos=0/6$",
+            )
+            counts = []
+            for line in progress_lines:
+                match = re.search(r"completed_videos=(\d+)/(\d+)", line)
+                self.assertIsNotNone(match)
+                assert match is not None
+                counts.append(int(match.group(1)))
+                self.assertEqual(int(match.group(2)), 6)
+            self.assertEqual(counts[0], 0)
+            self.assertEqual(counts[-1], 6)
+            self.assertEqual(counts, sorted(counts))
+            last_progress_index = max(index for index, line in enumerate(lines) if "completed_videos=" in line)
+            for phrase in ("validation phase started", "merge phase started", "publish phase started", "complete phase finished"):
+                phase_index = next(index for index, line in enumerate(lines) if phrase in line)
+                self.assertGreater(phase_index, last_progress_index)
+            self.assertGreater(stream.flush_count, 0)
+
+    def test_parallel_progress_log_seconds_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (1, 1))
+            config_path = root / "parallel.json"
+            config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "parallel",
+                        parallel_workers=2,
+                        expected_video_count=2,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            config = load_suite_config(config_path)
+            for value in (0.0, -1.0, float("nan"), float("inf")):
+                with self.assertRaisesRegex(ValueError, "progress_log_seconds"):
+                    run_parallel_suite(config, progress_log_seconds=value)
+
+        args = parse_args(["--config", "suite.json", "--progress-log-seconds", "30"])
+        self.assertEqual(args.progress_log_seconds, 30.0)
+        for value in ("0", "-1", "nan", "inf"):
+            with self.assertRaises(SystemExit):
+                parse_args(["--config", "suite.json", "--progress-log-seconds", value])
+
     def test_partition_boundaries_are_deterministic_complete_and_contiguous(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -200,10 +299,44 @@ class PolicySuiteParallelTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with self.assertRaisesRegex(ValueError, "cannot read manifest image"):
-                self.run_parallel_suite(config_path)
+            stream = FlushCountingStringIO()
+            with contextlib.redirect_stdout(stream):
+                with self.assertRaisesRegex(ValueError, "cannot read manifest image"):
+                    self.run_parallel_suite(config_path)
             self.assertFalse(output_dir.exists())
             self.assertEqual(list(root.glob(".failed.parallel-staging-*")), [])
+            self.assertNotIn("complete phase finished", stream.getvalue())
+
+    def test_worker_counter_updates_only_after_complete_video_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (2, 2), missing_image=(1, 0))
+            config_path = root / "parallel.json"
+            config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "parallel",
+                        parallel_workers=1,
+                        expected_video_count=2,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            config = load_suite_config(config_path)
+            spans = _validate_manifest_layout(ManifestAdapter(manifest_path, image_root, dataset="imagenet_vid", split="train"))
+            shard = VideoShard(index=0, spans=spans)
+            shard_root = root / "shards"
+            shard_root.mkdir()
+            counter = Counter()
+
+            with self.assertRaisesRegex(ValueError, "cannot read manifest image"):
+                _run_shard(ShardTask(config, shard, shard_root, TEST_GIT_COMMIT, counter))
+
+            self.assertEqual(counter.value, 1)
+            self.assertFalse((shard_root / "shard-00").exists())
+            self.assertEqual(list(shard_root.glob(".shard-00.staging-*")), [])
 
     def test_parallel_rejects_collisions_and_serial_misuse(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

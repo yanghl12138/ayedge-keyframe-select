@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 from .policy_suite import load_suite_config
 from .policy_suite_parallel import run_parallel_suite
+
+
+def positive_finite_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be finite and positive") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("must be finite and positive")
+    return parsed
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -14,13 +25,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True, help="frozen parallel suite JSON config")
     parser.add_argument("--output-dir", type=Path, help="optional empty output directory override")
     parser.add_argument("--workers", type=int, help="must match parallel_workers in the frozen config")
+    parser.add_argument(
+        "--progress-log-seconds",
+        type=positive_finite_float,
+        default=30.0,
+        help="positive finite completed-video progress log interval in seconds",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     config = load_suite_config(args.config)
-    output_dir = run_parallel_suite(config, output_dir=args.output_dir, worker_count=args.workers)
+    output_dir = run_parallel_suite(
+        config,
+        output_dir=args.output_dir,
+        worker_count=args.workers,
+        progress_log_seconds=args.progress_log_seconds,
+    )
     print(output_dir)
 
 

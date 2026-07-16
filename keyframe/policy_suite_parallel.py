@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 import ctypes
 import errno
 import hashlib
 import json
+import logging
 import math
 import multiprocessing
 import os
 from pathlib import Path
 import shutil
+import sys
+import time
 from typing import Any, Iterable, Iterator
 from uuid import uuid4
 
@@ -30,6 +33,12 @@ from .policy_suite import (
     _write_json_line,
     capture_launch_git_commit,
 )
+
+
+LOGGER = logging.getLogger(__name__)
+_PROGRESS_HANDLER_MARKER = "_aye_edge_policy_suite_progress_handler"
+_PROGRESS_LOG_FORMAT = "%(asctime)s - %(message)s"
+_PROGRESS_DATE_FORMAT = "%Y-%m-%d %H:%M:%S%z"
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,7 @@ class ShardTask:
     shard: VideoShard
     shard_root: Path
     launch_git_commit: str
+    completed_video_counter: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -186,6 +196,47 @@ def _write_json(path: Path, value: dict[str, Any]) -> None:
         os.fsync(handle.fileno())
 
 
+def _progress_logger() -> logging.Logger:
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
+    formatter = logging.Formatter(_PROGRESS_LOG_FORMAT, datefmt=_PROGRESS_DATE_FORMAT)
+    for handler in LOGGER.handlers:
+        if getattr(handler, _PROGRESS_HANDLER_MARKER, False):
+            handler.setFormatter(formatter)
+            if isinstance(handler, logging.StreamHandler):
+                handler.setStream(sys.stdout)
+            return LOGGER
+    handler = logging.StreamHandler(sys.stdout)
+    setattr(handler, _PROGRESS_HANDLER_MARKER, True)
+    handler.setFormatter(formatter)
+    LOGGER.addHandler(handler)
+    return LOGGER
+
+
+def _validate_progress_log_seconds(progress_log_seconds: float) -> float:
+    try:
+        value = float(progress_log_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("progress_log_seconds must be finite and positive") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("progress_log_seconds must be finite and positive")
+    return value
+
+
+def _mark_completed_video(counter: Any | None) -> None:
+    if counter is None:
+        return
+    counter.value = int(counter.value) + 1
+
+
+def _completed_video_total(counters: Iterable[Any], source_video_count: int) -> int:
+    return min(source_video_count, sum(int(counter.value) for counter in counters))
+
+
+def _log_completed_videos(logger: logging.Logger, completed: int, source_video_count: int) -> None:
+    logger.info("completed_videos=%d/%d", completed, source_video_count)
+
+
 def _shard_video_digest(shard: VideoShard) -> str:
     digest = hashlib.sha256()
     for span in shard.spans:
@@ -256,18 +307,42 @@ def _run_shard(task: ShardTask) -> ShardResult:
         stats = [PolicyOutputStats(spec=spec, run_id=None) for spec in task.config.policies]
         for spec in task.config.policies:
             handles.append((stage_dir / f"{spec.policy_id}.jsonl").open("w", encoding="utf-8"))
+        span_iter = iter(task.shard.spans)
+        current_span: VideoSpan | None = next(span_iter)
+        current_span_rows = 0
         for packet in adapter.iter_packets():
+            metadata = packet.metadata
+            if current_span is None:
+                raise ValueError(f"shard {task.shard.index} produced rows after the declared video spans")
+            if (
+                metadata.dataset != current_span.dataset
+                or metadata.split != current_span.split
+                or metadata.video_id != current_span.video_id
+            ):
+                raise ValueError(
+                    f"shard {task.shard.index} video boundary mismatch: expected {current_span.video_id}, "
+                    f"received {metadata.video_id}"
+                )
             for index, row in enumerate(engine.process(packet)):
                 _write_json_line(handles[index], row)
                 stats[index].row_count += 1
                 stats[index].selected_count += int(row["selected"])
                 if stats[index].run_id is None:
                     stats[index].run_id = str(row["run_id"])
+            current_span_rows += 1
+            if current_span_rows == current_span.frame_count:
+                _mark_completed_video(task.completed_video_counter)
+                current_span = next(span_iter, None)
+                current_span_rows = 0
+            elif current_span_rows > current_span.frame_count:
+                raise ValueError(f"shard {task.shard.index} produced too many rows for video {current_span.video_id}")
         if any(item.row_count != task.shard.frame_count for item in stats):
             raise ValueError(
                 f"shard {task.shard.index} source row count mismatch: "
                 f"expected {task.shard.frame_count}, received {[item.row_count for item in stats]}"
             )
+        if current_span is not None:
+            raise ValueError(f"shard {task.shard.index} did not complete video {current_span.video_id}")
         _flush_and_close(handles)
         handles.clear()
         _write_json(
@@ -473,8 +548,11 @@ def run_parallel_suite(
     *,
     output_dir: Path | None = None,
     worker_count: int | None = None,
+    progress_log_seconds: float = 30.0,
 ) -> Path:
     """Generate a frozen suite by disjoint complete-video workers."""
+    progress_interval = _validate_progress_log_seconds(progress_log_seconds)
+    logger = _progress_logger()
     launch_git_commit = capture_launch_git_commit()
     resolved_worker_count = worker_count if worker_count is not None else config.parallel_workers
     if resolved_worker_count is None:
@@ -508,18 +586,46 @@ def run_parallel_suite(
     shard_root.mkdir()
     published = False
     try:
-        tasks = [ShardTask(config, shard, shard_root, launch_git_commit) for shard in shards]
         results: dict[int, ShardResult] = {}
         _cap_worker_threads()
         context = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=resolved_worker_count, mp_context=context) as executor:
-            futures = {executor.submit(_run_shard, task): task.shard.index for task in tasks}
-            for future in as_completed(futures):
-                result = future.result()
-                if result.index in results:
-                    raise ValueError(f"duplicate worker result for shard {result.index}")
-                results[result.index] = result
+        with context.Manager() as manager:
+            completed_video_counters = [manager.Value("i", 0) for _ in shards]
+            tasks = [
+                ShardTask(config, shard, shard_root, launch_git_commit, completed_video_counters[shard.index])
+                for shard in shards
+            ]
+            _log_completed_videos(logger, 0, source_video_count)
+            next_progress_log = time.monotonic() + progress_interval
+            with ProcessPoolExecutor(max_workers=resolved_worker_count, mp_context=context) as executor:
+                futures = {executor.submit(_run_shard, task): task.shard.index for task in tasks}
+                pending = set(futures)
+                while pending:
+                    timeout = max(0.0, next_progress_log - time.monotonic())
+                    done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+                    if not done:
+                        _log_completed_videos(
+                            logger,
+                            _completed_video_total(completed_video_counters, source_video_count),
+                            source_video_count,
+                        )
+                        next_progress_log = time.monotonic() + progress_interval
+                        continue
+                    for future in done:
+                        result = future.result()
+                        if result.index in results:
+                            raise ValueError(f"duplicate worker result for shard {result.index}")
+                        results[result.index] = result
+                        _log_completed_videos(
+                            logger,
+                            _completed_video_total(completed_video_counters, source_video_count),
+                            source_video_count,
+                        )
+                        next_progress_log = time.monotonic() + progress_interval
+            _log_completed_videos(logger, source_video_count, source_video_count)
+        logger.info("validation phase started")
         _validate_worker_outputs(config, shards, shard_root, results, adapter.manifest_sha256, launch_git_commit)
+        logger.info("merge phase started")
         publish_dir = stage_root / "publish"
         publish_dir.mkdir()
         stats = _merge_shards(config, shards, results, publish_dir)
@@ -540,8 +646,10 @@ def run_parallel_suite(
             "shards": [_shard_summary(shard) for shard in shards],
         }
         _write_json(publish_dir / "suite_summary.json", summary)
+        logger.info("publish phase started")
         _publish_no_replace(publish_dir, target_dir)
         published = True
+        logger.info("complete phase finished output_dir=%s", target_dir)
         return target_dir
     finally:
         if not published:

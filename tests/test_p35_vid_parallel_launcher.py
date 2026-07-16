@@ -17,17 +17,26 @@ SERIAL_RETRY_CONFIG = REPO_ROOT / "configs" / "imagenet_vid_train_p35_training_c
 PARALLEL_R1_ID = "parallel_r1_20260716"
 R1_LAUNCHER = REPO_ROOT / "scripts" / f"run_p35_training_calibration_vid_{PARALLEL_R1_ID}.sh"
 R1_CONFIG = REPO_ROOT / "configs" / f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R1_ID}_policy_suite.json"
+PARALLEL_R2_ID = "parallel_r2_20260716"
+R2_LAUNCHER = REPO_ROOT / "scripts" / f"run_p35_training_calibration_vid_{PARALLEL_R2_ID}.sh"
+R2_CONFIG = REPO_ROOT / "configs" / f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R2_ID}_policy_suite.json"
 
 
 class P35VIDParallelLauncherTest(unittest.TestCase):
-    def run_launcher_function(self, function: str, *, sty: str | None) -> subprocess.CompletedProcess[str]:
+    def run_launcher_function(
+        self,
+        function: str,
+        *,
+        sty: str | None,
+        launcher: Path = LAUNCHER,
+    ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         if sty is None:
             environment.pop("STY", None)
         else:
             environment["STY"] = sty
         return subprocess.run(
-            ["bash", "-c", 'source "$1"; "$2"', "test", str(LAUNCHER), function],
+            ["bash", "-c", 'source "$1"; "$2"', "test", str(launcher), function],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -156,6 +165,63 @@ class P35VIDParallelLauncherTest(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("parallel VID R1 evidence collision", result.stderr)
+
+    def test_r2_config_and_launcher_preserve_r1_contract_with_progress_logging(self) -> None:
+        r1 = json.loads(R1_CONFIG.read_text(encoding="utf-8"))
+        r2 = json.loads(R2_CONFIG.read_text(encoding="utf-8"))
+        for field in (
+            "manifest", "image_root", "dataset", "split", "seed", "expected_manifest_sha256",
+            "expected_row_count", "expected_video_count", "parallel_workers", "policies",
+        ):
+            self.assertEqual(r2[field], r1[field])
+        self.assertEqual(r2["suite_id"], f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R2_ID}")
+        self.assertEqual(r2["output_dir"], f"outputs/{r2['suite_id']}")
+
+        source = R2_LAUNCHER.read_text(encoding="utf-8")
+        self.assertIn('parallel_id="parallel_r2_20260716"', source)
+        self.assertIn("p35_training_calibration_policy_suites.log", source)
+        self.assertIn(".ua_detrac_dev_train_p35_training_calibration.staging-2b9ee0cc2ef3403eb9bc18e60bda64fa", source)
+        self.assertIn("p35_training_calibration_policy_suites_retry_20260716.log", source)
+        self.assertIn("ua_detrac_dev_train_p35_training_calibration_retry_20260716", source)
+        self.assertIn("p35_training_calibration_imagenet_vid_parallel_20260716.log", source)
+        self.assertIn("p35_training_calibration_imagenet_vid_parallel_r1_20260716.log", source)
+        self.assertIn("require_distinct_from_preserved_evidence", source)
+        self.assertIn("refusing parallel VID R2 evidence collision", source)
+        self.assertIn("uv run python -u -m keyframe.policy_suite_parallel_cli", source)
+        self.assertIn("--workers 8 --progress-log-seconds 30", source)
+
+    def test_r2_screen_command_requires_and_embeds_the_bound_commit(self) -> None:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        result = subprocess.run(
+            [str(R2_LAUNCHER), "--print-screen-command", "--expected-launch-commit", commit],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn(f"p35_kcal_vid_{PARALLEL_R2_ID}", result.stdout)
+        self.assertIn("screen -L -Logfile", result.stdout)
+        self.assertIn(f"p35_training_calibration_imagenet_vid_{PARALLEL_R2_ID}.screen.log", result.stdout)
+        self.assertIn("--run-foreground --expected-launch-commit", result.stdout)
+        self.assertIn(commit, result.stdout)
+
+    def test_r2_launcher_rejects_aliases_to_preserved_evidence(self) -> None:
+        for body in (
+            'log_path="$consumed_parallel_r1_log_path"; require_distinct_from_preserved_evidence /tmp/new-output',
+            'screen_log_path="$serial_retry_screen_log_path"; require_distinct_from_preserved_evidence /tmp/new-output',
+            'require_distinct_from_preserved_evidence "$accepted_ua_retry_output"',
+            'require_distinct_from_preserved_evidence "$failed_initial_ua_staging_dir"',
+        ):
+            result = subprocess.run(
+                ["bash", "-c", f'source "$1"; {body}', "test", str(R2_LAUNCHER)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("parallel VID R2 evidence collision", result.stderr)
 
 
 if __name__ == "__main__":

@@ -131,3 +131,20 @@ frozen nine non-All-Frames policies, and the exact VID manifest hash, row, and
 video identities. Render and preflight before an authorized external screen
 launch; do not launch from this preparation commit until independent read-only
 review accepts it.
+
+### P35 VID Parallel R2 Namespace
+
+The R1 namespace is consumed by a completed preparation/launch attempt whose
+operator-facing progress signal was insufficient. The provenance-distinct
+progress-log replacement is `parallel_r2_20260716`: use only
+`scripts/run_p35_training_calibration_vid_parallel_r2_20260716.sh` with
+`configs/imagenet_vid_train_p35_training_calibration_parallel_r2_20260716_policy_suite.json`.
+It preserves the R1 manifest, SHA256, 1,122,397 rows, 3,862 videos, eight
+workers, seed 42, and frozen nine non-All-Frames policies, and adds timestamped
+main-process completed-video progress logging. It requires
+`--expected-launch-commit <HEAD>` and refuses R2 log/output/hidden-staging
+collisions while treating the failed initial serial evidence, serial retry
+evidence, accepted UA retry output, first parallel evidence, and R1 evidence as
+protected preserved inputs. Render and preflight before an authorized external
+screen launch; do not production-launch R2 from the preparation commit until
+independent read-only review accepts it.
