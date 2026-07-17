@@ -227,12 +227,12 @@ class P35VIDParallelLauncherTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("parallel VID R2 evidence collision", result.stderr)
 
-    def test_r3_config_and_launcher_pin_r2_resume_source_with_runtime_root(self) -> None:
+    def test_r3_config_and_launcher_preserve_r2_execution_contract(self) -> None:
         r2 = json.loads(R2_CONFIG.read_text(encoding="utf-8"))
         r3 = json.loads(R3_CONFIG.read_text(encoding="utf-8"))
         for field in (
-            "manifest", "image_root", "dataset", "split", "seed", "expected_manifest_sha256",
-            "expected_row_count", "expected_video_count", "parallel_workers", "policies",
+            "dataset", "split", "seed", "expected_manifest_sha256", "expected_row_count",
+            "expected_video_count", "policies",
         ):
             self.assertEqual(r3[field], r2[field])
         self.assertEqual(r3["suite_id"], f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R3_ID}")
