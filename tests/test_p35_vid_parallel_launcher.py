@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 from keyframe.policy_suite import FROZEN_NON_ALL_FRAMES_POLICY_IDS, load_suite_config
@@ -250,8 +251,66 @@ class P35VIDParallelLauncherTest(unittest.TestCase):
         self.assertIn("--resume-source-staging-dir", source)
         self.assertIn("--resume-source-config", source)
         self.assertIn("--resume-source-git-commit", source)
+        self.assertIn("--inspect-resume-plan", source)
+        self.assertIn('--expected-resume-videos "$accepted_resume_videos"', source)
+        self.assertIn('--expected-resume-rows "$accepted_resume_rows"', source)
         self.assertNotIn("git remote", source)
         self.assertNotIn("git push", source)
+
+    def test_r3_resume_plan_validation_passes_exact_accepted_totals_to_cli(self) -> None:
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; uv() { printf "%s\\n" "$*"; }; validate_resume_plan',
+                "test",
+                str(R3_LAUNCHER),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--inspect-resume-plan", result.stdout)
+        self.assertIn("--expected-resume-videos 1794", result.stdout)
+        self.assertIn("--expected-resume-rows 502119", result.stdout)
+        self.assertIn("--resume-source-staging-dir", result.stdout)
+
+    def test_r3_external_and_foreground_preflight_fail_on_resume_plan_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            for context in ("external", "foreground"):
+                with self.subTest(context=context):
+                    result = subprocess.run(
+                        [
+                            "bash",
+                            "-c",
+                            """
+source "$1"
+log_path="$2/log"
+screen_log_path="$2/screen.log"
+resume_source_staging_dir="$2/source"
+mkdir -p "$resume_source_staging_dir"
+require_expected_launch_commit() { :; }
+require_no_parallel_screen() { :; }
+require_foreground_screen() { :; }
+parallel_namespace_is_clear() { :; }
+validate_config() { :; }
+validate_resume_plan() { printf 'resume-plan-called\\n'; return 23; }
+preflight "$3"
+""",
+                            "test",
+                            str(R3_LAUNCHER),
+                            temporary_directory,
+                            context,
+                        ],
+                        cwd=REPO_ROOT,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 23, result.stderr)
+                    self.assertEqual(result.stdout, "resume-plan-called\n")
+                    self.assertFalse((Path(temporary_directory) / "log").exists())
+                    self.assertFalse((Path(temporary_directory) / "screen.log").exists())
 
     def test_r3_screen_command_requires_and_embeds_the_bound_commit(self) -> None:
         commit = subprocess.run(

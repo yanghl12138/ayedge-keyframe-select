@@ -42,6 +42,7 @@ LOGGER = logging.getLogger(__name__)
 _PROGRESS_HANDLER_MARKER = "_aye_edge_policy_suite_progress_handler"
 _PROGRESS_LOG_FORMAT = "%(asctime)s - %(message)s"
 _PROGRESS_DATE_FORMAT = "%Y-%m-%d %H:%M:%S%z"
+RESUME_PLAN_SCHEMA_VERSION = "aye-edge-parallel-resume-plan-v1"
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,15 @@ class _ShardResumePlan:
 class _ResumePlan:
     source: ResumeSource
     shards: tuple[_ShardResumePlan, ...]
+
+
+@dataclass(frozen=True)
+class _PreparedParallelSuite:
+    adapter: ManifestAdapter
+    source_row_count: int
+    source_video_count: int
+    shards: tuple[VideoShard, ...]
+    resume_plan: _ResumePlan | None
 
 
 def _validate_manifest_layout(adapter: ManifestAdapter) -> tuple[VideoSpan, ...]:
@@ -1124,6 +1134,110 @@ def _prepare_resume_plan(
     return _ResumePlan(source=source, shards=shard_plans)
 
 
+def _resolve_parallel_worker_count(config: SuiteConfig, worker_count: int | None) -> int:
+    resolved_worker_count = worker_count if worker_count is not None else config.parallel_workers
+    if resolved_worker_count is None:
+        raise ValueError("parallel suite config must declare parallel_workers or receive worker_count")
+    if config.parallel_workers is not None and resolved_worker_count != config.parallel_workers:
+        raise ValueError("parallel worker_count must match the frozen config")
+    return resolved_worker_count
+
+
+def _prepare_parallel_suite(
+    config: SuiteConfig,
+    worker_count: int,
+    resume_source_staging_dir: Path | None,
+    resume_source_config: Path | None,
+    resume_source_git_commit: str | None,
+) -> _PreparedParallelSuite:
+    adapter = ManifestAdapter(config.manifest, config.image_root, dataset=config.dataset, split=config.split)
+    if config.expected_manifest_sha256 is not None and adapter.manifest_sha256 != config.expected_manifest_sha256:
+        raise ValueError(
+            f"source manifest SHA256 mismatch: expected {config.expected_manifest_sha256}, received {adapter.manifest_sha256}"
+        )
+    spans = _validate_manifest_layout(adapter)
+    source_row_count = sum(span.frame_count for span in spans)
+    source_video_count = len(spans)
+    if config.expected_row_count is not None and source_row_count != config.expected_row_count:
+        raise ValueError(
+            f"source manifest row count mismatch: expected {config.expected_row_count}, received {source_row_count}"
+        )
+    if config.expected_video_count is not None and source_video_count != config.expected_video_count:
+        raise ValueError(
+            f"source manifest video count mismatch: expected {config.expected_video_count}, received {source_video_count}"
+        )
+    shards = partition_video_spans(spans, worker_count)
+    resume_plan = _prepare_resume_plan(
+        config,
+        shards,
+        adapter.manifest_sha256,
+        resume_source_staging_dir,
+        resume_source_config,
+        resume_source_git_commit,
+    )
+    return _PreparedParallelSuite(
+        adapter=adapter,
+        source_row_count=source_row_count,
+        source_video_count=source_video_count,
+        shards=shards,
+        resume_plan=resume_plan,
+    )
+
+
+def inspect_parallel_suite_resume_plan(
+    config: SuiteConfig,
+    *,
+    worker_count: int | None = None,
+    resume_source_staging_dir: Path | None = None,
+    resume_source_config: Path | None = None,
+    resume_source_git_commit: str | None = None,
+) -> dict[str, Any]:
+    """Validate and report a resume plan without decoding images or creating outputs."""
+    resolved_worker_count = _resolve_parallel_worker_count(config, worker_count)
+    prepared = _prepare_parallel_suite(
+        config,
+        resolved_worker_count,
+        resume_source_staging_dir,
+        resume_source_config,
+        resume_source_git_commit,
+    )
+    plan = prepared.resume_plan
+    if plan is None:
+        raise ValueError("resume source is required for resume plan inspection")
+    return {
+        "schema_version": RESUME_PLAN_SCHEMA_VERSION,
+        "target_config": str(config.source_config_path),
+        "target_config_sha256": config.source_config_sha256,
+        "source_staging_dir": str(plan.source.staging_dir),
+        "source_config": str(plan.source.config.source_config_path),
+        "source_config_sha256": plan.source.config.source_config_sha256,
+        "source_git_commit": plan.source.git_commit,
+        "manifest": str(config.manifest),
+        "manifest_sha256": prepared.adapter.manifest_sha256,
+        "source_row_count": prepared.source_row_count,
+        "source_video_count": prepared.source_video_count,
+        "worker_count": resolved_worker_count,
+        "total_reused_video_count": sum(shard.reused_video_count for shard in plan.shards),
+        "total_reused_row_count": sum(shard.reused_row_count for shard in plan.shards),
+        "shards": [
+            {
+                "shard_index": shard.index,
+                "source_line_range": [shard.start_line, shard.stop_line],
+                "source_video_count": len(shard.spans),
+                "source_directory_kind": shard_plan.source_directory_kind,
+                "source_directory": (
+                    str(shard_plan.source_directory) if shard_plan.source_directory is not None else None
+                ),
+                "reused_video_count": shard_plan.reused_video_count,
+                "reused_row_count": shard_plan.reused_row_count,
+                "boundary_source_line": shard_plan.boundary_source_line,
+                "boundary_video_id": shard_plan.boundary_video_id,
+            }
+            for shard, shard_plan in zip(prepared.shards, plan.shards, strict=True)
+        ],
+    }
+
+
 def _merge_shards(
     config: SuiteConfig,
     shards: tuple[VideoShard, ...],
@@ -1197,11 +1311,7 @@ def run_parallel_suite(
     progress_interval = _validate_progress_log_seconds(progress_log_seconds)
     logger = _progress_logger()
     launch_git_commit = capture_launch_git_commit()
-    resolved_worker_count = worker_count if worker_count is not None else config.parallel_workers
-    if resolved_worker_count is None:
-        raise ValueError("parallel suite config must declare parallel_workers or receive worker_count")
-    if config.parallel_workers is not None and resolved_worker_count != config.parallel_workers:
-        raise ValueError("parallel worker_count must match the frozen config")
+    resolved_worker_count = _resolve_parallel_worker_count(config, worker_count)
     resolved_runtime_image_root = (runtime_image_root or config.image_root).resolve()
     if not resolved_runtime_image_root.is_dir():
         raise ValueError(f"runtime image root is not a directory: {resolved_runtime_image_root}")
@@ -1209,31 +1319,18 @@ def run_parallel_suite(
     if target_dir.exists():
         raise FileExistsError(f"refusing to overwrite existing suite output directory: {target_dir}")
     target_dir.parent.mkdir(parents=True, exist_ok=True)
-    adapter = ManifestAdapter(config.manifest, config.image_root, dataset=config.dataset, split=config.split)
-    if config.expected_manifest_sha256 is not None and adapter.manifest_sha256 != config.expected_manifest_sha256:
-        raise ValueError(
-            f"source manifest SHA256 mismatch: expected {config.expected_manifest_sha256}, received {adapter.manifest_sha256}"
-        )
-    spans = _validate_manifest_layout(adapter)
-    source_row_count = sum(span.frame_count for span in spans)
-    source_video_count = len(spans)
-    if config.expected_row_count is not None and source_row_count != config.expected_row_count:
-        raise ValueError(
-            f"source manifest row count mismatch: expected {config.expected_row_count}, received {source_row_count}"
-        )
-    if config.expected_video_count is not None and source_video_count != config.expected_video_count:
-        raise ValueError(
-            f"source manifest video count mismatch: expected {config.expected_video_count}, received {source_video_count}"
-        )
-    shards = partition_video_spans(spans, resolved_worker_count)
-    resume_plan = _prepare_resume_plan(
+    prepared = _prepare_parallel_suite(
         config,
-        shards,
-        adapter.manifest_sha256,
+        resolved_worker_count,
         resume_source_staging_dir,
         resume_source_config,
         resume_source_git_commit,
     )
+    adapter = prepared.adapter
+    source_row_count = prepared.source_row_count
+    source_video_count = prepared.source_video_count
+    shards = prepared.shards
+    resume_plan = prepared.resume_plan
     resumed_video_count = sum(shard.reused_video_count for shard in resume_plan.shards) if resume_plan is not None else 0
     stage_root = target_dir.parent / f".{target_dir.name}.parallel-staging-{uuid4().hex}"
     shard_root = stage_root / "shards"

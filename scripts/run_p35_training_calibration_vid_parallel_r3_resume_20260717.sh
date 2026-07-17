@@ -156,6 +156,18 @@ print(f"policy_ids={','.join(spec.policy_id for spec in target.policies)}")
 PY
 }
 
+validate_resume_plan() {
+  uv run python -m keyframe.policy_suite_parallel_cli \
+    --config "$config_path" \
+    --workers 8 \
+    --inspect-resume-plan \
+    --expected-resume-videos "$accepted_resume_videos" \
+    --expected-resume-rows "$accepted_resume_rows" \
+    --resume-source-staging-dir "$resume_source_staging_dir" \
+    --resume-source-config "$resume_source_config" \
+    --resume-source-git-commit "$resume_source_git_commit"
+}
+
 parallel_namespace_is_clear() {
   local context="$1"
   local collision
@@ -267,6 +279,7 @@ preflight() {
     return 1
   fi
   validate_config
+  validate_resume_plan
   local output_dir
   output_dir="$(output_dir_from_config)"
   require_distinct_from_preserved_evidence "$output_dir"
