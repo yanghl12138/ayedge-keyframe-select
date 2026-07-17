@@ -35,7 +35,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate a frozen keyframe policy suite with complete-video parallel workers")
     parser.add_argument("--config", type=Path, required=True, help="frozen parallel suite JSON config")
     parser.add_argument("--output-dir", type=Path, help="optional empty output directory override")
-    parser.add_argument("--workers", type=int, help="must match parallel_workers in the frozen config")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        help="must match the frozen target config normally; resume workers may differ from target config and source shard count",
+    )
     parser.add_argument("--runtime-image-root", type=Path, help="optional physical image root used only for decoding")
     parser.add_argument("--resume-source-staging-dir", type=Path, help="optional source parallel staging directory")
     parser.add_argument("--resume-source-config", type=Path, help="optional source suite config")

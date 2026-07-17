@@ -311,8 +311,6 @@ def _validate_resume_git_commit(git_commit: str) -> str:
 
 def _resume_execution_identity(config: SuiteConfig) -> dict[str, Any]:
     return {
-        "manifest": str(config.manifest),
-        "image_root": str(config.image_root),
         "dataset": config.dataset,
         "split": config.split,
         "seed": config.seed,
@@ -320,7 +318,6 @@ def _resume_execution_identity(config: SuiteConfig) -> dict[str, Any]:
         "expected_manifest_sha256": config.expected_manifest_sha256,
         "expected_row_count": config.expected_row_count,
         "expected_video_count": config.expected_video_count,
-        "parallel_workers": config.parallel_workers,
     }
 
 
@@ -863,9 +860,14 @@ def _validate_worker_outputs(
                 raise ValueError(f"worker {shard.index} output provenance mismatch for {output_name}")
 
 
-def _iter_shard_metadata(config: SuiteConfig, shard: VideoShard) -> Iterator[FrameMetadata]:
+def _iter_shard_metadata(
+    config: SuiteConfig,
+    shard: VideoShard,
+    *,
+    manifest_path: Path | None = None,
+) -> Iterator[FrameMetadata]:
     adapter = ManifestAdapter(
-        config.manifest,
+        manifest_path or config.manifest,
         config.image_root,
         dataset=config.dataset,
         split=config.split,
@@ -875,7 +877,14 @@ def _iter_shard_metadata(config: SuiteConfig, shard: VideoShard) -> Iterator[Fra
     yield from adapter.iter_metadata()
 
 
-def _validate_merged_row(row: Any, metadata: FrameMetadata, spec: PolicySpec, seed: int) -> None:
+def _validate_merged_row(
+    row: Any,
+    metadata: FrameMetadata,
+    spec: PolicySpec,
+    seed: int,
+    *,
+    allow_input_source_path_mismatch: bool = False,
+) -> None:
     if not isinstance(row, dict):
         raise ValueError("worker JSONL row must be an object")
     state = PolicyDecisionState(spec, seed=seed)
@@ -896,12 +905,13 @@ def _validate_merged_row(row: Any, metadata: FrameMetadata, spec: PolicySpec, se
         "config_sha256": state.config_sha256,
         "seed": seed,
         "input_file_name": metadata.file_name,
-        "input_source_path": metadata.source_path,
         "input_fps": metadata.fps,
     }
     for name, value in expected.items():
         if row.get(name) != value:
             raise ValueError(f"worker row provenance/order mismatch for {spec.policy_id}: field {name}")
+    if not allow_input_source_path_mismatch and row.get("input_source_path") != metadata.source_path:
+        raise ValueError(f"worker row provenance/order mismatch for {spec.policy_id}: field input_source_path")
     if not isinstance(row.get("selected"), bool):
         raise ValueError(f"worker row selected field is invalid for {spec.policy_id}")
     if not isinstance(row.get("reason"), str) or not row["reason"]:
@@ -916,6 +926,8 @@ def _validate_resume_policy_file(
     shard: VideoShard,
     spec: PolicySpec,
     source_file: Path,
+    *,
+    manifest_path: Path | None = None,
 ) -> _SourcePolicyValidation:
     if not source_file.is_file():
         raise ValueError(f"resume source policy file is missing: {source_file}")
@@ -935,7 +947,7 @@ def _validate_resume_policy_file(
     selected_count = 0
     run_id: str | None = None
     byte_offset = 0
-    metadata_iter = iter(_iter_shard_metadata(config, shard))
+    metadata_iter = iter(_iter_shard_metadata(config, shard, manifest_path=manifest_path))
     with source_file.open("rb") as handle:
         while True:
             raw_line = handle.readline()
@@ -1063,7 +1075,13 @@ def _build_resume_plan_for_shard(
         _validate_resume_source_summary(source, shard, source_dir, manifest_sha256)
 
     validations = [
-        _validate_resume_policy_file(source.config, shard, spec, source_dir / f"{spec.policy_id}.jsonl")
+        _validate_resume_policy_file(
+            source.config,
+            shard,
+            spec,
+            source_dir / f"{spec.policy_id}.jsonl",
+            manifest_path=config.manifest,
+        )
         for spec in source.config.policies
     ]
     common_video_count = min(item.complete_video_count for item in validations)
@@ -1106,11 +1124,8 @@ def _prepare_resume_plan(
     config: SuiteConfig,
     shards: tuple[VideoShard, ...],
     manifest_sha256: str,
-    resume_source_staging_dir: Path | None,
-    resume_source_config: Path | None,
-    resume_source_git_commit: str | None,
+    source: ResumeSource | None,
 ) -> _ResumePlan | None:
-    source = _resolve_resume_source(resume_source_staging_dir, resume_source_config, resume_source_git_commit)
     if source is None:
         return None
     _validate_resume_config_identity(config, source)
@@ -1134,11 +1149,20 @@ def _prepare_resume_plan(
     return _ResumePlan(source=source, shards=shard_plans)
 
 
-def _resolve_parallel_worker_count(config: SuiteConfig, worker_count: int | None) -> int:
+def _resolve_parallel_worker_count(
+    config: SuiteConfig,
+    worker_count: int | None,
+    *,
+    allow_config_mismatch: bool,
+) -> int:
     resolved_worker_count = worker_count if worker_count is not None else config.parallel_workers
     if resolved_worker_count is None:
         raise ValueError("parallel suite config must declare parallel_workers or receive worker_count")
-    if config.parallel_workers is not None and resolved_worker_count != config.parallel_workers:
+    if (
+        not allow_config_mismatch
+        and config.parallel_workers is not None
+        and resolved_worker_count != config.parallel_workers
+    ):
         raise ValueError("parallel worker_count must match the frozen config")
     return resolved_worker_count
 
@@ -1150,6 +1174,11 @@ def _prepare_parallel_suite(
     resume_source_config: Path | None,
     resume_source_git_commit: str | None,
 ) -> _PreparedParallelSuite:
+    source = _resolve_resume_source(
+        resume_source_staging_dir,
+        resume_source_config,
+        resume_source_git_commit,
+    )
     adapter = ManifestAdapter(config.manifest, config.image_root, dataset=config.dataset, split=config.split)
     if config.expected_manifest_sha256 is not None and adapter.manifest_sha256 != config.expected_manifest_sha256:
         raise ValueError(
@@ -1166,14 +1195,15 @@ def _prepare_parallel_suite(
         raise ValueError(
             f"source manifest video count mismatch: expected {config.expected_video_count}, received {source_video_count}"
         )
-    shards = partition_video_spans(spans, worker_count)
+    shard_count = source.config.parallel_workers if source is not None else worker_count
+    if shard_count is None:
+        raise ValueError("resume source config must declare parallel_workers")
+    shards = partition_video_spans(spans, shard_count)
     resume_plan = _prepare_resume_plan(
         config,
         shards,
         adapter.manifest_sha256,
-        resume_source_staging_dir,
-        resume_source_config,
-        resume_source_git_commit,
+        source,
     )
     return _PreparedParallelSuite(
         adapter=adapter,
@@ -1193,7 +1223,11 @@ def inspect_parallel_suite_resume_plan(
     resume_source_git_commit: str | None = None,
 ) -> dict[str, Any]:
     """Validate and report a resume plan without decoding images or creating outputs."""
-    resolved_worker_count = _resolve_parallel_worker_count(config, worker_count)
+    resolved_worker_count = _resolve_parallel_worker_count(
+        config,
+        worker_count,
+        allow_config_mismatch=resume_source_config is not None,
+    )
     prepared = _prepare_parallel_suite(
         config,
         resolved_worker_count,
@@ -1243,6 +1277,7 @@ def _merge_shards(
     shards: tuple[VideoShard, ...],
     results: dict[int, ShardResult],
     publish_dir: Path,
+    resume_plan: _ResumePlan | None,
 ) -> list[PolicyOutputStats]:
     handles: list[Any] = []
     stats = [PolicyOutputStats(spec=spec, run_id=None) for spec in config.policies]
@@ -1253,7 +1288,10 @@ def _merge_shards(
             for shard in shards:
                 input_path = results[shard.index].output_dir / f"{spec.policy_id}.jsonl"
                 with input_path.open(encoding="utf-8") as input_handle:
-                    for metadata in _iter_shard_metadata(config, shard):
+                    resumed_row_count = (
+                        resume_plan.shards[shard.index].reused_row_count if resume_plan is not None else 0
+                    )
+                    for row_index, metadata in enumerate(_iter_shard_metadata(config, shard)):
                         raw_line = input_handle.readline()
                         if not raw_line:
                             raise ValueError(f"worker {shard.index} output is incomplete for {spec.policy_id}")
@@ -1261,7 +1299,13 @@ def _merge_shards(
                             row = json.loads(raw_line)
                         except json.JSONDecodeError as exc:
                             raise ValueError(f"invalid worker JSONL for {spec.policy_id}") from exc
-                        _validate_merged_row(row, metadata, spec, config.seed)
+                        _validate_merged_row(
+                            row,
+                            metadata,
+                            spec,
+                            config.seed,
+                            allow_input_source_path_mismatch=row_index < resumed_row_count,
+                        )
                         _write_json_line(handles[policy_index], row)
                         stats[policy_index].row_count += 1
                         stats[policy_index].selected_count += int(row["selected"])
@@ -1311,7 +1355,11 @@ def run_parallel_suite(
     progress_interval = _validate_progress_log_seconds(progress_log_seconds)
     logger = _progress_logger()
     launch_git_commit = capture_launch_git_commit()
-    resolved_worker_count = _resolve_parallel_worker_count(config, worker_count)
+    resolved_worker_count = _resolve_parallel_worker_count(
+        config,
+        worker_count,
+        allow_config_mismatch=resume_source_config is not None,
+    )
     resolved_runtime_image_root = (runtime_image_root or config.image_root).resolve()
     if not resolved_runtime_image_root.is_dir():
         raise ValueError(f"runtime image root is not a directory: {resolved_runtime_image_root}")
@@ -1415,7 +1463,7 @@ def run_parallel_suite(
         logger.info("merge phase started")
         publish_dir = stage_root / "publish"
         publish_dir.mkdir()
-        stats = _merge_shards(config, shards, results, publish_dir)
+        stats = _merge_shards(config, shards, results, publish_dir, resume_plan)
         if any(item.row_count != source_row_count for item in stats):
             raise ValueError("merged policy outputs do not provide exact global coverage")
         summary = _summary(

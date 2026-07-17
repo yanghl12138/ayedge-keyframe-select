@@ -308,6 +308,7 @@ class PolicySuiteParallelTest(unittest.TestCase):
         config_path: Path,
         *,
         progress_log_seconds: float = 30.0,
+        worker_count: int | None = None,
         runtime_image_root: Path | None = None,
         resume_source_staging_dir: Path | None = None,
         resume_source_config: Path | None = None,
@@ -317,6 +318,7 @@ class PolicySuiteParallelTest(unittest.TestCase):
         with patch("keyframe.policy_suite_parallel.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
             return run_parallel_suite(
                 config,
+                worker_count=worker_count,
                 progress_log_seconds=progress_log_seconds,
                 runtime_image_root=runtime_image_root,
                 resume_source_staging_dir=resume_source_staging_dir,
@@ -724,7 +726,7 @@ class PolicySuiteParallelTest(unittest.TestCase):
                         manifest_path,
                         logical_root,
                         root / "baseline",
-                        parallel_workers=2,
+                        parallel_workers=3,
                         expected_video_count=4,
                     )
                 ),
@@ -862,6 +864,141 @@ class PolicySuiteParallelTest(unittest.TestCase):
                 expected = next(item for item in baseline_summary["policies"] if item["policy_id"] == policy_summary["policy_id"])
                 self.assertEqual(policy_summary["row_count"], expected["row_count"])
                 self.assertEqual(policy_summary["selected_count"], expected["selected_count"])
+
+    def test_resume_accepts_cross_root_same_manifest_content_and_preserves_source_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_manifest, source_image_root = write_vid_fixture(root / "source", (2, 2, 2, 2))
+            source_config_path = root / "source.json"
+            source_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        source_manifest,
+                        source_image_root,
+                        root / "source-output",
+                        parallel_workers=2,
+                        expected_video_count=4,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            source_stage, shards = source_staging_from_shards(source_config_path, partial_indices=(0,))
+            reused_rows = shards[0].frame_count
+
+            target_data = root / "target-data"
+            target_data.mkdir()
+            target_manifest = target_data / source_manifest.name
+            shutil.copy2(source_manifest, target_manifest)
+            target_image_root = target_data / "images"
+            shutil.copytree(source_image_root, target_image_root)
+            target_config_path = root / "target.json"
+            target_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        target_manifest,
+                        target_image_root,
+                        root / "target-output",
+                        parallel_workers=3,
+                        expected_video_count=4,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            source_manifest.unlink()
+
+            plan = inspect_parallel_suite_resume_plan(
+                load_suite_config(target_config_path),
+                worker_count=1,
+                resume_source_staging_dir=source_stage,
+                resume_source_config=source_config_path,
+                resume_source_git_commit=TEST_GIT_COMMIT,
+            )
+            self.assertEqual(plan["total_reused_video_count"], len(shards[0].spans))
+            self.assertEqual(plan["total_reused_row_count"], reused_rows)
+            self.assertEqual(plan["worker_count"], 1)
+            self.assertEqual(len(plan["shards"]), 2)
+
+            output = self.run_parallel_suite(
+                target_config_path,
+                worker_count=1,
+                resume_source_staging_dir=source_stage,
+                resume_source_config=source_config_path,
+                resume_source_git_commit=TEST_GIT_COMMIT,
+            )
+            rows = [
+                json.loads(line)
+                for line in (output / f"{FROZEN_NON_ALL_FRAMES_POLICY_IDS[0]}.jsonl").read_text().splitlines()
+            ]
+            self.assertTrue(all(row["input_source_path"].startswith(str(source_image_root)) for row in rows[:reused_rows]))
+            self.assertTrue(all(row["input_source_path"].startswith(str(target_image_root)) for row in rows[reused_rows:]))
+            summary = json.loads((output / "suite_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["parallelization"]["worker_count"], 1)
+            self.assertEqual(summary["parallelization"]["shard_count"], 2)
+
+    def test_resume_rejects_cross_root_manifest_content_hash_and_policy_order_mismatches(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_manifest, source_image_root = write_vid_fixture(root / "source", (2, 2, 2, 2))
+            source_config_path = root / "source.json"
+            source_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        source_manifest,
+                        source_image_root,
+                        root / "source-output",
+                        parallel_workers=2,
+                        expected_video_count=4,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            source_stage, _ = source_staging_from_shards(source_config_path, partial_indices=(0,))
+
+            target_manifest = root / "target.frames.jsonl"
+            shutil.copy2(source_manifest, target_manifest)
+            target_config = non_all_training_config(
+                target_manifest,
+                source_image_root,
+                root / "target-output",
+                parallel_workers=2,
+                expected_video_count=4,
+            )
+            records = target_manifest.read_text(encoding="utf-8").splitlines()
+            first = json.loads(records[0])
+            first["annotation_count"] += 1
+            records[0] = json.dumps(first)
+            target_manifest.write_text("\n".join(records) + "\n", encoding="utf-8")
+            target_config["expected_manifest_sha256"] = sha256_file(target_manifest)
+            content_mismatch_config = root / "content-mismatch.json"
+            content_mismatch_config.write_text(json.dumps(target_config), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "config identity mismatch for expected_manifest_sha256"):
+                inspect_parallel_suite_resume_plan(
+                    load_suite_config(content_mismatch_config),
+                    resume_source_staging_dir=source_stage,
+                    resume_source_config=source_config_path,
+                    resume_source_git_commit=TEST_GIT_COMMIT,
+                )
+
+            shutil.copy2(source_manifest, target_manifest)
+            order_mismatch = non_all_training_config(
+                target_manifest,
+                source_image_root,
+                root / "order-output",
+                parallel_workers=2,
+                expected_video_count=4,
+            )
+            order_mismatch["policies"] = list(reversed(order_mismatch["policies"]))
+            order_mismatch_config = root / "order-mismatch.json"
+            order_mismatch_config.write_text(json.dumps(order_mismatch), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "frozen ordered set"):
+                inspect_parallel_suite_resume_plan(
+                    load_suite_config(order_mismatch_config),
+                    resume_source_staging_dir=source_stage,
+                    resume_source_config=source_config_path,
+                    resume_source_git_commit=TEST_GIT_COMMIT,
+                )
 
     def test_resume_plan_inspection_is_read_only_and_does_not_decode_images(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

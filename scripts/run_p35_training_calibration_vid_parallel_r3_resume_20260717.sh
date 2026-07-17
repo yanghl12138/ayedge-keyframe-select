@@ -114,8 +114,8 @@ if source.source_config_sha256 != expected_source_config_sha:
 if not runtime_root.is_dir():
     raise SystemExit(f"runtime image root is not a directory: {runtime_root}")
 fields = (
-    "manifest", "image_root", "dataset", "split", "seed", "expected_manifest_sha256",
-    "expected_row_count", "expected_video_count", "parallel_workers",
+    "dataset", "split", "seed", "expected_manifest_sha256",
+    "expected_row_count", "expected_video_count",
 )
 for field in fields:
     if getattr(target, field) != getattr(source, field):

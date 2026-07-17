@@ -254,6 +254,8 @@ class P35VIDParallelLauncherTest(unittest.TestCase):
         self.assertIn("--inspect-resume-plan", source)
         self.assertIn('--expected-resume-videos "$accepted_resume_videos"', source)
         self.assertIn('--expected-resume-rows "$accepted_resume_rows"', source)
+        self.assertNotIn('"manifest", "image_root", "dataset"', source)
+        self.assertNotIn('"expected_row_count", "expected_video_count", "parallel_workers"', source)
         self.assertNotIn("git remote", source)
         self.assertNotIn("git push", source)
 
