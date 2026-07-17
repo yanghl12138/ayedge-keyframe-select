@@ -25,6 +25,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True, help="frozen parallel suite JSON config")
     parser.add_argument("--output-dir", type=Path, help="optional empty output directory override")
     parser.add_argument("--workers", type=int, help="must match parallel_workers in the frozen config")
+    parser.add_argument("--runtime-image-root", type=Path, help="optional physical image root used only for decoding")
+    parser.add_argument("--resume-source-staging-dir", type=Path, help="optional source parallel staging directory")
+    parser.add_argument("--resume-source-config", type=Path, help="optional source suite config")
+    parser.add_argument("--resume-source-git-commit", help="optional source Git commit")
     parser.add_argument(
         "--progress-log-seconds",
         type=positive_finite_float,
@@ -42,6 +46,10 @@ def main(argv: list[str] | None = None) -> None:
         output_dir=args.output_dir,
         worker_count=args.workers,
         progress_log_seconds=args.progress_log_seconds,
+        runtime_image_root=args.runtime_image_root,
+        resume_source_staging_dir=args.resume_source_staging_dir,
+        resume_source_config=args.resume_source_config,
+        resume_source_git_commit=args.resume_source_git_commit,
     )
     print(output_dir)
 

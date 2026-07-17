@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -250,16 +251,77 @@ def write_vid_fixture(
     return manifest_path, image_root
 
 
+def tree_sha256s(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): sha256_file(path)
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def truncate_jsonl(path: Path, row_count: int, *, tail: bytes = b"") -> None:
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(b"".join(lines[:row_count]) + tail)
+
+
+def source_staging_from_shards(
+    config_path: Path,
+    *,
+    complete_indices: tuple[int, ...] = (),
+    partial_indices: tuple[int, ...] = (),
+    source_git_commit: str = TEST_GIT_COMMIT,
+) -> tuple[Path, tuple[VideoShard, ...]]:
+    config = load_suite_config(config_path)
+    spans = _validate_manifest_layout(ManifestAdapter(config.manifest, config.image_root, dataset=config.dataset, split=config.split))
+    assert config.parallel_workers is not None
+    shards = partition_video_spans(spans, config.parallel_workers)
+    source_stage = config_path.parent / "source.parallel-staging-test"
+    shard_root = source_stage / "shards"
+    shard_root.mkdir(parents=True)
+    for index in (*complete_indices, *partial_indices):
+        _run_shard(
+            ShardTask(
+                config,
+                shards[index],
+                shard_root,
+                source_git_commit,
+                config.image_root.resolve(),
+            )
+        )
+        if index in partial_indices:
+            published = shard_root / f"shard-{index:02d}"
+            hidden = shard_root / f".shard-{index:02d}.staging-test"
+            published.rename(hidden)
+            (hidden / "shard_summary.json").unlink()
+    return source_stage, shards
+
+
 class PolicySuiteParallelTest(unittest.TestCase):
     def run_serial_suite(self, config_path: Path) -> Path:
         config = load_suite_config(config_path)
         with patch("keyframe.policy_suite.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
             return run_suite(config)
 
-    def run_parallel_suite(self, config_path: Path, *, progress_log_seconds: float = 30.0) -> Path:
+    def run_parallel_suite(
+        self,
+        config_path: Path,
+        *,
+        progress_log_seconds: float = 30.0,
+        runtime_image_root: Path | None = None,
+        resume_source_staging_dir: Path | None = None,
+        resume_source_config: Path | None = None,
+        resume_source_git_commit: str | None = None,
+    ) -> Path:
         config = load_suite_config(config_path)
         with patch("keyframe.policy_suite_parallel.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
-            return run_parallel_suite(config, progress_log_seconds=progress_log_seconds)
+            return run_parallel_suite(
+                config,
+                progress_log_seconds=progress_log_seconds,
+                runtime_image_root=runtime_image_root,
+                resume_source_staging_dir=resume_source_staging_dir,
+                resume_source_config=resume_source_config,
+                resume_source_git_commit=resume_source_git_commit,
+            )
 
     def test_parallel_suite_matches_serial_ordered_rows_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -529,7 +591,7 @@ class PolicySuiteParallelTest(unittest.TestCase):
             counter = Counter()
 
             with self.assertRaisesRegex(ValueError, "cannot read manifest image"):
-                _run_shard(ShardTask(config, shard, shard_root, TEST_GIT_COMMIT, counter))
+                _run_shard(ShardTask(config, shard, shard_root, TEST_GIT_COMMIT, image_root.resolve(), counter))
 
             self.assertEqual(counter.value, 1)
             self.assertFalse((shard_root / "shard-00").exists())
@@ -559,7 +621,7 @@ class PolicySuiteParallelTest(unittest.TestCase):
             shard = VideoShard(index=0, spans=spans)
             baseline_root = root / "baseline-shards"
             baseline_root.mkdir()
-            baseline = _run_shard(ShardTask(config, shard, baseline_root, TEST_GIT_COMMIT))
+            baseline = _run_shard(ShardTask(config, shard, baseline_root, TEST_GIT_COMMIT, image_root.resolve()))
             baseline_files = {
                 path.name: path.read_bytes() for path in baseline.output_dir.iterdir() if path.is_file()
             }
@@ -573,7 +635,9 @@ class PolicySuiteParallelTest(unittest.TestCase):
                     shard_root.mkdir()
                     stream = FlushCountingStringIO()
                     with contextlib.redirect_stdout(stream):
-                        result = _run_shard(ShardTask(config, shard, shard_root, TEST_GIT_COMMIT, counter))
+                        result = _run_shard(
+                            ShardTask(config, shard, shard_root, TEST_GIT_COMMIT, image_root.resolve(), counter)
+                        )
 
                     warning_lines = [
                         line
@@ -644,6 +708,268 @@ class PolicySuiteParallelTest(unittest.TestCase):
                 self.run_parallel_suite(config_path)
             self.assertFalse(output_dir.exists())
             self.assertEqual(list(root.glob(".bad-count.parallel-staging-*")), [])
+
+    def test_runtime_image_root_decodes_without_changing_policy_jsonl_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, logical_root = write_vid_fixture(root, (3, 2, 4, 1))
+            runtime_root = root / "runtime-images"
+            shutil.copytree(logical_root, runtime_root)
+            baseline_config_path = root / "baseline.json"
+            runtime_config_path = root / "runtime.json"
+            baseline_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        logical_root,
+                        root / "baseline",
+                        parallel_workers=2,
+                        expected_video_count=4,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            runtime_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        logical_root,
+                        root / "runtime",
+                        parallel_workers=2,
+                        expected_video_count=4,
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            baseline_output = self.run_parallel_suite(baseline_config_path)
+            shutil.rmtree(logical_root)
+            runtime_output = self.run_parallel_suite(runtime_config_path, runtime_image_root=runtime_root)
+
+            for policy_id in FROZEN_NON_ALL_FRAMES_POLICY_IDS:
+                self.assertEqual(
+                    (runtime_output / f"{policy_id}.jsonl").read_bytes(),
+                    (baseline_output / f"{policy_id}.jsonl").read_bytes(),
+                )
+            summary = json.loads((runtime_output / "suite_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["image_roots"]["logical_image_root"], str(logical_root))
+            self.assertEqual(summary["image_roots"]["runtime_image_root"], str(runtime_root.resolve()))
+
+    def test_resume_reuses_only_common_complete_video_prefix_and_preserves_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (2, 2, 2, 2, 2, 2))
+            source_config_path = root / "source.json"
+            baseline_config_path = root / "baseline.json"
+            resume_config_path = root / "resume.json"
+            source_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "source-output",
+                        parallel_workers=3,
+                        expected_video_count=6,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            baseline_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "baseline",
+                        parallel_workers=3,
+                        expected_video_count=6,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            resume_config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "resume",
+                        parallel_workers=3,
+                        expected_video_count=6,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            baseline_output = self.run_parallel_suite(baseline_config_path)
+            source_stage, shards = source_staging_from_shards(
+                source_config_path,
+                complete_indices=(0,),
+                partial_indices=(1,),
+            )
+            hidden_partial = source_stage / "shards" / ".shard-01.staging-test"
+            first_partial_video_rows = shards[1].spans[0].frame_count
+            policy_ids = tuple(FROZEN_NON_ALL_FRAMES_POLICY_IDS)
+            truncate_jsonl(hidden_partial / f"{policy_ids[0]}.jsonl", first_partial_video_rows + 1)
+            truncate_jsonl(hidden_partial / f"{policy_ids[1]}.jsonl", first_partial_video_rows, tail=b'{"truncated"')
+            before_source_hashes = tree_sha256s(source_stage)
+
+            stream = FlushCountingStringIO()
+            with contextlib.redirect_stdout(stream):
+                resumed_output = self.run_parallel_suite(
+                    resume_config_path,
+                    progress_log_seconds=60.0,
+                    resume_source_staging_dir=source_stage,
+                    resume_source_config=source_config_path,
+                    resume_source_git_commit=TEST_GIT_COMMIT,
+                )
+
+            self.assertEqual(tree_sha256s(source_stage), before_source_hashes)
+            for policy_id in FROZEN_NON_ALL_FRAMES_POLICY_IDS:
+                self.assertEqual(
+                    (resumed_output / f"{policy_id}.jsonl").read_bytes(),
+                    (baseline_output / f"{policy_id}.jsonl").read_bytes(),
+                )
+
+            reused_videos = len(shards[0].spans) + 1
+            reused_rows = shards[0].frame_count + first_partial_video_rows
+            progress_pattern = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{4} - (\d+)/6$")
+            progress_counts = [
+                int(match.group(1))
+                for line in stream.getvalue().splitlines()
+                if (match := progress_pattern.fullmatch(line)) is not None
+            ]
+            self.assertGreaterEqual(len(progress_counts), 2)
+            self.assertEqual(progress_counts[0], reused_videos)
+            self.assertEqual(progress_counts[-1], 6)
+
+            summary = json.loads((resumed_output / "suite_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["source_row_count"], 12)
+            self.assertEqual(summary["resume"]["source_staging_dir"], str(source_stage.resolve()))
+            self.assertEqual(summary["resume"]["source_config"], str(source_config_path.resolve()))
+            self.assertEqual(summary["resume"]["source_git_commit"], TEST_GIT_COMMIT)
+            self.assertEqual(summary["resume"]["total_reused_video_count"], reused_videos)
+            self.assertEqual(summary["resume"]["total_reused_row_count"], reused_rows)
+            self.assertEqual(summary["resume"]["target_logical_image_root"], str(image_root))
+            self.assertEqual(summary["resume"]["target_runtime_image_root"], str(image_root.resolve()))
+            shard_resume = summary["resume"]["shards"]
+            self.assertEqual([item["source_directory_kind"] for item in shard_resume], ["complete_shard", "partial_hidden_shard", "absent_shard"])
+            self.assertEqual([item["reused_video_count"] for item in shard_resume], [2, 1, 0])
+            self.assertEqual([item["reused_row_count"] for item in shard_resume], [4, 2, 0])
+            partial_policy = shard_resume[1]["policies"][1]
+            self.assertEqual(partial_policy["source_complete_video_count"], 1)
+            self.assertEqual(partial_policy["copied_prefix_bytes"], len((hidden_partial / f"{policy_ids[1]}.jsonl").read_bytes()) - len(b'{"truncated"'))
+            for policy_summary in summary["policies"]:
+                baseline_summary = json.loads((baseline_output / "suite_summary.json").read_text(encoding="utf-8"))
+                expected = next(item for item in baseline_summary["policies"] if item["policy_id"] == policy_summary["policy_id"])
+                self.assertEqual(policy_summary["row_count"], expected["row_count"])
+                self.assertEqual(policy_summary["selected_count"], expected["selected_count"])
+
+    def test_resume_rejects_row_provenance_mismatch_and_ambiguous_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (2, 2, 2, 2))
+            config_path = root / "parallel.json"
+            config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "resume",
+                        parallel_workers=2,
+                        expected_video_count=4,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            source_stage, _ = source_staging_from_shards(config_path, partial_indices=(0,))
+            hidden_partial = source_stage / "shards" / ".shard-00.staging-test"
+            policy_path = hidden_partial / f"{FROZEN_NON_ALL_FRAMES_POLICY_IDS[0]}.jsonl"
+            rows = policy_path.read_text(encoding="utf-8").splitlines()
+            first = json.loads(rows[0])
+            first["policy_id"] = "foreign_policy"
+            rows[0] = json.dumps(first, sort_keys=True, allow_nan=False, separators=(",", ":"))
+            policy_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            before_source_hashes = tree_sha256s(source_stage)
+
+            with self.assertRaisesRegex(ValueError, "provenance/order mismatch"):
+                self.run_parallel_suite(
+                    config_path,
+                    resume_source_staging_dir=source_stage,
+                    resume_source_config=config_path,
+                    resume_source_git_commit=TEST_GIT_COMMIT,
+                )
+            self.assertEqual(tree_sha256s(source_stage), before_source_hashes)
+            self.assertFalse((root / "resume").exists())
+
+            (source_stage / "shards" / ".shard-00.staging-other").mkdir()
+            with self.assertRaisesRegex(ValueError, "ambiguous partial artifacts"):
+                self.run_parallel_suite(
+                    config_path,
+                    resume_source_staging_dir=source_stage,
+                    resume_source_config=config_path,
+                    resume_source_git_commit=TEST_GIT_COMMIT,
+                )
+
+    def test_resume_requires_all_source_identity_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (1, 1))
+            config_path = root / "parallel.json"
+            config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "resume",
+                        parallel_workers=2,
+                        expected_video_count=2,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "must be provided together"):
+                self.run_parallel_suite(config_path, resume_source_staging_dir=root / "source")
+
+    def test_resume_worker_failure_prevents_publication_and_preserves_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_vid_fixture(root, (2, 2, 2, 2, 2, 2))
+            config_path = root / "parallel.json"
+            config_path.write_text(
+                json.dumps(
+                    non_all_training_config(
+                        manifest_path,
+                        image_root,
+                        root / "resume-fail",
+                        parallel_workers=3,
+                        expected_video_count=6,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            source_stage, _ = source_staging_from_shards(config_path, complete_indices=(0,), partial_indices=(1,))
+            before_source_hashes = tree_sha256s(source_stage)
+            original_run_shard = parallel_module._run_shard
+
+            def fail_last_worker(task: ShardTask) -> object:
+                if task.shard.index == 2:
+                    raise RuntimeError("injected worker failure")
+                return original_run_shard(task)
+
+            with (
+                patch("keyframe.policy_suite_parallel.ProcessPoolExecutor", InlineExecutor),
+                patch("keyframe.policy_suite_parallel.wait", wait_one_inline),
+                patch("keyframe.policy_suite_parallel._run_shard", fail_last_worker),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "injected worker failure"):
+                    self.run_parallel_suite(
+                        config_path,
+                        resume_source_staging_dir=source_stage,
+                        resume_source_config=config_path,
+                        resume_source_git_commit=TEST_GIT_COMMIT,
+                    )
+
+            self.assertEqual(tree_sha256s(source_stage), before_source_hashes)
+            self.assertFalse((root / "resume-fail").exists())
+            self.assertEqual(list(root.glob(".resume-fail.parallel-staging-*")), [])
 
 
 if __name__ == "__main__":

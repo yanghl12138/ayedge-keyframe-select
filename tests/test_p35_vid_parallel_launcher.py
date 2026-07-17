@@ -20,6 +20,9 @@ R1_CONFIG = REPO_ROOT / "configs" / f"imagenet_vid_train_p35_training_calibratio
 PARALLEL_R2_ID = "parallel_r2_20260716"
 R2_LAUNCHER = REPO_ROOT / "scripts" / f"run_p35_training_calibration_vid_{PARALLEL_R2_ID}.sh"
 R2_CONFIG = REPO_ROOT / "configs" / f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R2_ID}_policy_suite.json"
+PARALLEL_R3_ID = "parallel_r3_resume_20260717"
+R3_LAUNCHER = REPO_ROOT / "scripts" / f"run_p35_training_calibration_vid_{PARALLEL_R3_ID}.sh"
+R3_CONFIG = REPO_ROOT / "configs" / f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R3_ID}_policy_suite.json"
 
 
 class P35VIDParallelLauncherTest(unittest.TestCase):
@@ -222,6 +225,66 @@ class P35VIDParallelLauncherTest(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("parallel VID R2 evidence collision", result.stderr)
+
+    def test_r3_config_and_launcher_pin_r2_resume_source_with_runtime_root(self) -> None:
+        r2 = json.loads(R2_CONFIG.read_text(encoding="utf-8"))
+        r3 = json.loads(R3_CONFIG.read_text(encoding="utf-8"))
+        for field in (
+            "manifest", "image_root", "dataset", "split", "seed", "expected_manifest_sha256",
+            "expected_row_count", "expected_video_count", "parallel_workers", "policies",
+        ):
+            self.assertEqual(r3[field], r2[field])
+        self.assertEqual(r3["suite_id"], f"imagenet_vid_train_p35_training_calibration_{PARALLEL_R3_ID}")
+        self.assertEqual(r3["output_dir"], f"outputs/{r3['suite_id']}")
+
+        source = R3_LAUNCHER.read_text(encoding="utf-8")
+        self.assertIn('parallel_id="parallel_r3_resume_20260717"', source)
+        self.assertIn("parallel_r2_20260716_policy_suite.json", source)
+        self.assertIn(".imagenet_vid_train_p35_training_calibration_parallel_r2_20260716.parallel-staging-5e3d26810deb411d992a8c3f6d1bf2d3", source)
+        self.assertIn('resume_source_git_commit="662e62a38dbaa88c8f2b136f907ce291b493570f"', source)
+        self.assertIn('resume_source_config_sha256="2b66d4b3a06881deb96becc2c0b6f8b66f0dd141efaac78b05d2cf7f29810d29"', source)
+        self.assertIn('runtime_image_root="/home/kokomi/datasets/ILSVRC2015/Data/VID"', source)
+        self.assertIn("accepted_resume_videos=1794", source)
+        self.assertIn("accepted_resume_rows=502119", source)
+        self.assertIn("--runtime-image-root", source)
+        self.assertIn("--resume-source-staging-dir", source)
+        self.assertIn("--resume-source-config", source)
+        self.assertIn("--resume-source-git-commit", source)
+        self.assertNotIn("git remote", source)
+        self.assertNotIn("git push", source)
+
+    def test_r3_screen_command_requires_and_embeds_the_bound_commit(self) -> None:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        result = subprocess.run(
+            [str(R3_LAUNCHER), "--print-screen-command", "--expected-launch-commit", commit],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn(f"p35_kcal_vid_{PARALLEL_R3_ID}", result.stdout)
+        self.assertIn("screen -L -Logfile", result.stdout)
+        self.assertIn(f"p35_training_calibration_imagenet_vid_{PARALLEL_R3_ID}.screen.log", result.stdout)
+        self.assertIn("--run-foreground --expected-launch-commit", result.stdout)
+        self.assertIn(commit, result.stdout)
+
+    def test_r3_launcher_rejects_aliases_to_preserved_evidence(self) -> None:
+        for body in (
+            'log_path="$interrupted_parallel_r2_log_path"; require_distinct_from_preserved_evidence /tmp/new-output',
+            'screen_log_path="$serial_retry_screen_log_path"; require_distinct_from_preserved_evidence /tmp/new-output',
+            'require_distinct_from_preserved_evidence "$accepted_ua_retry_output"',
+            'require_distinct_from_preserved_evidence "$resume_source_staging_dir"',
+        ):
+            result = subprocess.run(
+                ["bash", "-c", f'source "$1"; {body}', "test", str(R3_LAUNCHER)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("parallel VID R3 resume evidence collision", result.stderr)
 
 
 if __name__ == "__main__":

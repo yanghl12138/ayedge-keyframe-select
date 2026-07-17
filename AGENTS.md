@@ -148,3 +148,22 @@ evidence, accepted UA retry output, first parallel evidence, and R1 evidence as
 protected preserved inputs. Render and preflight before an authorized external
 screen launch; do not production-launch R2 from the preparation commit until
 independent read-only review accepts it.
+
+### P35 VID Parallel R3 Resume Namespace
+
+The R2 namespace is interrupted evidence and must remain immutable. The
+provenance-distinct complete-video-boundary resume replacement is
+`parallel_r3_resume_20260717`: use only
+`scripts/run_p35_training_calibration_vid_parallel_r3_resume_20260717.sh` with
+`configs/imagenet_vid_train_p35_training_calibration_parallel_r3_resume_20260717_policy_suite.json`.
+It pins the R2 source staging directory
+`outputs/.imagenet_vid_train_p35_training_calibration_parallel_r2_20260716.parallel-staging-5e3d26810deb411d992a8c3f6d1bf2d3`,
+source config SHA256
+`2b66d4b3a06881deb96becc2c0b6f8b66f0dd141efaac78b05d2cf7f29810d29`, source
+commit `662e62a38dbaa88c8f2b136f907ce291b493570f`, and the accepted
+conservative prefix of 1,794 videos / 502,119 rows. The logical config image
+root remains `/home/yang/datasets/ILSVRC2015/Data/VID` so copied R2 rows and
+new rows preserve identical provenance strings; the launcher passes the remote
+physical decode root `/home/kokomi/datasets/ILSVRC2015/Data/VID` with
+`--runtime-image-root`. Do not launch R3 until implementation review, Git sync,
+and R2 staging transfer are accepted.
