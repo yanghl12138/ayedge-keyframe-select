@@ -7,6 +7,8 @@
   "split": "dev_val",
   "output_dir": "outputs/ua_detrac_dev_val_global_diffpeak_20260723",
   "seed": 42,
+  "expected_manifest_sha256": "be9285be75d11586e03762d263eacee955fa5c1e51485f8565d71b5634f8fef1",
+  "expected_row_count": 17417,
   "policies": [
     {"family": "all_frames", "value": null},
     {"family": "fixed_interval", "value": 2},
