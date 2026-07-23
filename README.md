@@ -1,4 +1,4 @@
-## Causal Keyframe Policies
+## Keyframe Policies
 
 `keyframe.policy_cli` generates one `aye-edge-video-v1` decision row per source
 frame from a frozen frame-manifest JSONL. It reads the accepted converter rows
@@ -20,23 +20,39 @@ uv run python -m keyframe.policy_cli \
 
 Supported frozen P13/P33 policies are `all_frames`, `fixed_interval` with
 values `2`, `4`, and `8`, `ssim` with thresholds `0.5`, `0.6`, and `0.7`, and
-`reducto_diffpeak` with thresholds `0.3`, `0.5`, and `0.7`. SSIM and
-Reducto-style DiffPeak compare only the current frame and the most recently
-selected keyframe; the reference changes only after a selection. Empty inputs
-produce an empty JSONL, while non-empty videos must begin at frame zero and
-have contiguous frame indices.
+`reducto_diffpeak` with thresholds `0.3`, `0.5`, and `0.7`. SSIM remains a
+streaming causal policy that compares the current frame with the most recently
+selected keyframe. DiffPeak is the restored whole-video legacy algorithm from
+the parent of `cce3dcd`: for each complete video it converts frames to
+grayscale, applies `GaussianBlur(9,9)`, keeps the first frame as the fixed
+reference, builds a `cv2.subtract` plus `countNonZero` difference curve, runs
+`peakutils.baseline(y, 2)`, and selects
+`peakutils.indexes(y - base, threshold, min_dist=1)` with PeakUtils' relative
+normalized threshold semantics. Empty inputs produce an empty JSONL, while
+non-empty videos must begin at frame zero and have contiguous frame indices.
 
 ## Production Frozen Suites
 
 The UA-DETRAC `dev_val` and ImageNet VID `val` production suites run all ten
-frozen policies in one source-image decode pass. Each policy has independent
-causal reference state, so its JSONL is byte-equivalent to a corresponding C3
+frozen policies with one source-image decode per frame. The runner buffers one
+complete video before writing decisions, because DiffPeak is a whole-video
+peak-picking policy. Each policy JSONL is byte-equivalent to a corresponding
 single-policy run. Both tracked configs fix seed `42`, native source-image
 decoding with OpenCV BGR color mode, and no resize or crop.
 
 ```bash
 uv run python -m keyframe.policy_suite_cli \
   --config configs/ua_detrac_dev_val_frozen_policy_suite.json
+```
+
+For regenerated UA/VID training or validation decisions with the restored
+whole-video DiffPeak implementation, use the `global_diffpeak_20260723`
+configs. They publish to distinct output directories and do not overwrite the
+older frozen outputs:
+
+```bash
+uv run python -m keyframe.policy_suite_cli \
+  --config configs/ua_detrac_dev_val_global_diffpeak_policy_suite.json
 ```
 
 The runner refuses an existing output directory. It first writes an untracked

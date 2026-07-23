@@ -8,7 +8,7 @@ from .policy_runner import PolicySpec, iter_policy_rows, write_jsonl
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Generate causal aye-edge-video-v1 keyframe decisions")
+    parser = argparse.ArgumentParser(description="Generate aye-edge-video-v1 keyframe decisions")
     parser.add_argument("--manifest", type=Path, required=True, help="source frame manifest JSONL")
     parser.add_argument("--image-root", type=Path, required=True, help="root resolving manifest file_name paths")
     parser.add_argument("--dataset", choices=("imagenet_vid", "ua_detrac"), help="required for converter manifests")

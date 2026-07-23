@@ -9,7 +9,7 @@ from .policy_suite import load_suite_config, run_suite
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Generate the frozen UA-DETRAC causal keyframe policy suite in one decode pass")
+    parser = argparse.ArgumentParser(description="Generate a frozen keyframe policy suite")
     parser.add_argument("--config", type=Path, required=True, help="frozen suite JSON config")
     parser.add_argument("--output-dir", type=Path, help="optional empty output directory override")
     return parser.parse_args(argv)

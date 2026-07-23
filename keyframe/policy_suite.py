@@ -1,4 +1,4 @@
-"""One-pass production runner for the frozen causal keyframe policy suite."""
+"""One-pass production runner for frozen keyframe policy suites."""
 
 from __future__ import annotations
 
@@ -20,9 +20,12 @@ from .policy_runner import (
     FROZEN_INTERVALS,
     FROZEN_SIMILARITY_THRESHOLDS,
     SEED,
+    WHOLE_VIDEO_POLICY_FAMILIES,
     PacketStreamValidator,
     PolicyDecisionState,
     PolicySpec,
+    iter_policy_row_batches_by_video,
+    policy_algorithm_metadata,
 )
 
 
@@ -74,11 +77,15 @@ class PolicyOutputStats:
 
 
 class SuiteDecisionEngine:
-    """Fan one decoded packet into independent, bounded causal policy states."""
+    """Fan one decoded packet into independent streaming policy states."""
 
     def __init__(self, specs: Iterable[PolicySpec], *, seed: int = SEED) -> None:
+        resolved_specs = tuple(specs)
+        whole_video_specs = [spec.policy_id for spec in resolved_specs if spec.family in WHOLE_VIDEO_POLICY_FAMILIES]
+        if whole_video_specs:
+            raise ValueError(f"whole-video policies require batched suite processing: {whole_video_specs}")
         self._validator = PacketStreamValidator()
-        self._states = tuple(PolicyDecisionState(spec, seed=seed) for spec in specs)
+        self._states = tuple(PolicyDecisionState(spec, seed=seed) for spec in resolved_specs)
 
     @property
     def image_policy_reference_count(self) -> int:
@@ -300,6 +307,7 @@ def _summary(
                 "row_count": item.row_count,
                 "selected_count": item.selected_count,
                 "processed_frame_ratio": item.selected_count / item.row_count if item.row_count else 0.0,
+                "algorithm": policy_algorithm_metadata(item.spec),
             }
         )
     return {
@@ -324,7 +332,9 @@ def _summary(
             "opencv_version": cv2.__version__,
             "geometry": "native source-image geometry; no resize or crop",
             "source_frame_order": "input JSONL order; each video is one contiguous frame_index-0 block",
-            "causal_reference": "most_recently_selected_keyframe",
+            "policy_selection_scope": "per-policy; DiffPeak is whole_video and finalized after collecting each complete video",
+            "streaming_causal_reference": "SSIM uses most_recently_selected_keyframe",
+            "diffpeak_reference": "fixed_first_frame_per_video",
             "first_frame_selected": True,
         },
         "policies": policy_summaries,
@@ -356,13 +366,12 @@ def run_suite(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
 
     handles: list[Any] = []
     try:
-        engine = SuiteDecisionEngine(config.policies, seed=config.seed)
         stats = [PolicyOutputStats(spec=spec, run_id=None) for spec in config.policies]
         for spec in config.policies:
             handles.append((stage_dir / f"{spec.policy_id}.jsonl").open("w", encoding="utf-8"))
 
-        for packet in adapter.iter_packets():
-            for index, row in enumerate(engine.process(packet)):
+        for row_batch in iter_policy_row_batches_by_video(adapter.iter_packets(), config.policies, seed=config.seed):
+            for index, row in enumerate(row_batch):
                 _write_json_line(handles[index], row)
                 stats[index].row_count += 1
                 stats[index].selected_count += int(row["selected"])

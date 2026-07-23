@@ -24,12 +24,11 @@ from uuid import uuid4
 import cv2
 
 from .input_adapter import FrameMetadata, FramePacket, ManifestAdapter, sha256_file
-from .policy_runner import SCHEMA_VERSION, PolicyDecisionState, PolicySpec
+from .policy_runner import SCHEMA_VERSION, PolicyDecisionState, PolicySpec, iter_complete_video_policy_rows
 from .policy_suite import (
     SUITE_SCHEMA_VERSION,
     PolicyOutputStats,
     SuiteConfig,
-    SuiteDecisionEngine,
     _flush_and_close,
     _summary,
     _write_json_line,
@@ -665,6 +664,24 @@ def _iter_runtime_packets(
         yield FramePacket(frame=frame, metadata=metadata)
 
 
+def _write_complete_video_policy_rows(
+    video_packets: list[FramePacket],
+    config: SuiteConfig,
+    handles: list[Any],
+    stats: list[PolicyOutputStats],
+) -> None:
+    for index, spec in enumerate(config.policies):
+        rows = list(iter_complete_video_policy_rows(video_packets, spec, run_id=None, seed=config.seed))
+        if len(rows) != len(video_packets):
+            raise ValueError(f"complete-video policy row count mismatch for {spec.policy_id}")
+        for row in rows:
+            _write_json_line(handles[index], row)
+            stats[index].row_count += 1
+            stats[index].selected_count += int(row["selected"])
+            if stats[index].run_id is None:
+                stats[index].run_id = str(row["run_id"])
+
+
 def _run_shard(task: ShardTask) -> ShardResult:
     """Decode one disjoint complete-video shard and write its nine outputs."""
     _cap_worker_threads()
@@ -701,10 +718,10 @@ def _run_shard(task: ShardTask) -> ShardResult:
             )
             if logical_adapter.manifest_sha256 != manifest_sha256:
                 raise ValueError("manifest SHA256 changed during shard setup")
-            engine = SuiteDecisionEngine(task.config.policies, seed=task.config.seed)
             span_iter = iter(remaining_spans)
             current_span = next(span_iter)
             current_span_rows = 0
+            current_video_packets: list[FramePacket] = []
             for packet in _iter_runtime_packets(
                 task.config,
                 task.runtime_image_root,
@@ -723,14 +740,10 @@ def _run_shard(task: ShardTask) -> ShardResult:
                         f"shard {task.shard.index} video boundary mismatch: expected {current_span.video_id}, "
                         f"received {metadata.video_id}"
                     )
-                for index, row in enumerate(engine.process(packet)):
-                    _write_json_line(handles[index], row)
-                    stats[index].row_count += 1
-                    stats[index].selected_count += int(row["selected"])
-                    if stats[index].run_id is None:
-                        stats[index].run_id = str(row["run_id"])
+                current_video_packets.append(packet)
                 current_span_rows += 1
                 if current_span_rows == current_span.frame_count:
+                    _write_complete_video_policy_rows(current_video_packets, task.config, handles, stats)
                     if completed_video_counter is not None and not _mark_completed_video(
                         completed_video_counter,
                         task.shard.index,
@@ -738,6 +751,7 @@ def _run_shard(task: ShardTask) -> ShardResult:
                         completed_video_counter = None
                     current_span = next(span_iter, None)
                     current_span_rows = 0
+                    current_video_packets = []
                 elif current_span_rows > current_span.frame_count:
                     raise ValueError(f"shard {task.shard.index} produced too many rows for video {current_span.video_id}")
         if any(item.row_count != task.shard.frame_count for item in stats):

@@ -1,4 +1,4 @@
-"""Deterministic causal keyframe policies for `aye-edge-video-v1` manifests."""
+"""Deterministic keyframe policies for `aye-edge-video-v1` manifests."""
 
 from __future__ import annotations
 
@@ -7,14 +7,14 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Literal
+from typing import Any, Iterable, Iterator, Literal, Sequence
 
 import cv2
 import numpy as np
 from skimage.metrics import structural_similarity
 
 from .input_adapter import FramePacket
-from .keyframe_diff_peak import diffpeak_score
+from .keyframe_diff_peak import legacy_diffpeak_keyframe_mask
 
 
 SCHEMA_VERSION = "aye-edge-video-v1"
@@ -23,6 +23,7 @@ PolicyFamily = Literal["all_frames", "fixed_interval", "ssim", "reducto_diffpeak
 FROZEN_INTERVALS = frozenset((2, 4, 8))
 FROZEN_SIMILARITY_THRESHOLDS = frozenset((0.5, 0.6, 0.7))
 FROZEN_DIFFPEAK_THRESHOLDS = frozenset((0.3, 0.5, 0.7))
+WHOLE_VIDEO_POLICY_FAMILIES = frozenset(("reducto_diffpeak",))
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,8 @@ class PolicySpec:
             raise ValueError(f"ssim threshold must be one of {sorted(FROZEN_SIMILARITY_THRESHOLDS)}")
         elif self.family == "reducto_diffpeak" and self.value not in FROZEN_DIFFPEAK_THRESHOLDS:
             raise ValueError(f"reducto_diffpeak threshold must be one of {sorted(FROZEN_DIFFPEAK_THRESHOLDS)}")
+        elif self.family not in ("fixed_interval", "ssim", "reducto_diffpeak"):
+            raise ValueError(f"unknown policy family: {self.family}")
 
     @property
     def policy_id(self) -> str:
@@ -62,17 +65,64 @@ def _canonical_sha256(value: dict[str, Any]) -> str:
 
 
 def build_config_sha256(spec: PolicySpec, seed: int = SEED) -> str:
-    return _canonical_sha256(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "policy_id": spec.policy_id,
-            "policy_family": spec.family,
-            "policy_value": spec.value,
-            "seed": seed,
-            "comparison_reference": "most_recently_selected",
-            "diffpeak_score": "mean_absolute_grayscale_difference_divided_by_255",
+    config = {
+        "schema_version": SCHEMA_VERSION,
+        "policy_id": spec.policy_id,
+        "policy_family": spec.family,
+        "policy_value": spec.value,
+        "seed": seed,
+        "comparison_reference": "most_recently_selected",
+        "diffpeak_score": "mean_absolute_grayscale_difference_divided_by_255",
+    }
+    if spec.family == "reducto_diffpeak":
+        config.update(
+            {
+                "comparison_reference": "fixed_first_frame_per_video",
+                "diffpeak_score": "cv2.countNonZero(cv2.subtract(current_blurred_gray, first_blurred_gray))",
+                "grayscale": "cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)",
+                "blur": "cv2.GaussianBlur(gray, (9, 9), 0.0)",
+                "baseline": "peakutils.baseline(y, 2)",
+                "peak_detector": "peakutils.indexes(y - base, threshold, min_dist=1, thres_abs=False)",
+                "first_frame_selected": True,
+                "execution": "offline_complete_video",
+            }
+        )
+    return _canonical_sha256(config)
+
+
+def policy_algorithm_metadata(spec: PolicySpec) -> dict[str, Any]:
+    if spec.family == "all_frames":
+        return {
+            "selection_scope": "per_frame",
+            "algorithm": "select every source frame",
+            "first_frame_selected": True,
         }
-    )
+    if spec.family == "fixed_interval":
+        return {
+            "selection_scope": "per_frame",
+            "algorithm": "select frame_index divisible by fixed interval",
+            "first_frame_selected": True,
+        }
+    if spec.family == "ssim":
+        return {
+            "selection_scope": "streaming_causal",
+            "reference": "most_recently_selected_keyframe",
+            "algorithm": "cv2 grayscale SSIM below threshold",
+            "first_frame_selected": True,
+        }
+    if spec.family == "reducto_diffpeak":
+        return {
+            "selection_scope": "whole_video",
+            "reference": "fixed_first_frame_per_video",
+            "grayscale": "cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)",
+            "blur": "cv2.GaussianBlur(gray, (9, 9), 0.0)",
+            "difference_curve": "cv2.countNonZero(cv2.subtract(current_blurred_gray, first_blurred_gray))",
+            "baseline": "peakutils.baseline(y, 2)",
+            "peak_detector": "peakutils.indexes(y - base, threshold, min_dist=1, thres_abs=False)",
+            "threshold_semantics": "PeakUtils relative normalized threshold",
+            "first_frame_selected": True,
+        }
+    raise ValueError(f"unknown policy family: {spec.family}")
 
 
 def _ssim_score(reference_frame: np.ndarray, current_frame: np.ndarray) -> float:
@@ -138,7 +188,7 @@ class PacketStreamValidator:
 
 
 class PolicyDecisionState:
-    """Independent causal state for one policy in a decoded frame stream."""
+    """Independent streaming state for policies that do not need whole-video context."""
 
     def __init__(self, spec: PolicySpec, *, seed: int) -> None:
         self.spec = spec
@@ -148,7 +198,7 @@ class PolicyDecisionState:
 
     @property
     def retains_image_reference(self) -> bool:
-        return self.spec.family in ("ssim", "reducto_diffpeak")
+        return self.spec.family == "ssim"
 
     def begin_video(self) -> None:
         self.selected_reference = None
@@ -166,17 +216,14 @@ class PolicyDecisionState:
             interval = int(self.spec.value)
             selected = metadata.frame_index % interval == 0
             reason = "interval" if selected else "interval_skip"
+        elif self.spec.family == "reducto_diffpeak":
+            raise RuntimeError("reducto_diffpeak requires complete-video processing")
         else:
             if self.selected_reference is None:
                 raise AssertionError("contiguous video validation must establish a selected reference")
-            if self.spec.family == "ssim":
-                score = _ssim_score(self.selected_reference, packet.frame)
-                selected = score < float(self.spec.value)
-                reason = "similarity_below_threshold" if selected else "similarity_at_or_above_threshold"
-            else:
-                score = diffpeak_score(self.selected_reference, packet.frame)
-                selected = score >= float(self.spec.value)
-                reason = "difference_at_or_above_threshold" if selected else "difference_below_threshold"
+            score = _ssim_score(self.selected_reference, packet.frame)
+            selected = score < float(self.spec.value)
+            reason = "similarity_below_threshold" if selected else "similarity_at_or_above_threshold"
 
         if self.retains_image_reference and selected:
             self.selected_reference = packet.frame
@@ -210,6 +257,62 @@ class PolicyDecisionState:
         }
 
 
+def iter_complete_video_policy_rows(
+    video_packets: Sequence[FramePacket],
+    spec: PolicySpec,
+    *,
+    run_id: str | None = None,
+    seed: int = SEED,
+) -> Iterator[dict[str, Any]]:
+    """Emit one policy's rows for a single already-validated complete video."""
+    state = PolicyDecisionState(spec, seed=seed)
+    if spec.family == "reducto_diffpeak":
+        scores, selected_mask = legacy_diffpeak_keyframe_mask((packet.frame for packet in video_packets), float(spec.value))
+        for frame_offset, (packet, score, selected) in enumerate(zip(video_packets, scores, selected_mask, strict=True)):
+            if frame_offset == 0:
+                reason = "first_frame"
+            elif selected:
+                reason = "whole_video_peakutils_peak"
+            else:
+                reason = "whole_video_peakutils_non_peak"
+            yield state.row(packet, bool(selected), reason, float(score), run_id=run_id)
+        return
+
+    state.begin_video()
+    for packet in video_packets:
+        selected, reason, score = state.decide(packet)
+        yield state.row(packet, selected, reason, score, run_id=run_id)
+
+
+def iter_policy_row_batches_by_video(
+    packets: Iterable[FramePacket],
+    specs: Sequence[PolicySpec],
+    *,
+    seed: int = SEED,
+) -> Iterator[tuple[dict[str, Any], ...]]:
+    """Validate packets, batch each complete video, then emit rows in source order."""
+    validator = PacketStreamValidator()
+    video_packets: list[FramePacket] = []
+
+    def flush_video() -> Iterator[tuple[dict[str, Any], ...]]:
+        per_policy_rows = [
+            list(iter_complete_video_policy_rows(video_packets, spec, run_id=None, seed=seed))
+            for spec in specs
+        ]
+        for row_batch in zip(*per_policy_rows, strict=True):
+            yield row_batch
+
+    for packet in packets:
+        starts_new_video = validator.validate(packet)
+        if starts_new_video and video_packets:
+            yield from flush_video()
+            video_packets = []
+        video_packets.append(packet)
+
+    if video_packets:
+        yield from flush_video()
+
+
 def iter_policy_rows(
     packets: Iterable[FramePacket],
     spec: PolicySpec,
@@ -217,21 +320,28 @@ def iter_policy_rows(
     run_id: str | None = None,
     seed: int = SEED,
 ) -> Iterator[dict[str, Any]]:
-    """Run a policy causally, emitting one normalized row for each source frame.
+    """Run a policy, emitting one normalized row for each source frame.
 
     An empty iterable represents an empty video collection and intentionally
     produces no decision rows. A video with frames must begin at index zero and
-    remain contiguous, so an accidental partial manifest cannot change policy
-    reference state silently.
+    remain contiguous. Whole-video policies, currently DiffPeak, are finalized
+    only after the complete video has been collected.
     """
-    validator = PacketStreamValidator()
-    state = PolicyDecisionState(spec, seed=seed)
+    if run_id is None:
+        for row_batch in iter_policy_row_batches_by_video(packets, (spec,), seed=seed):
+            yield row_batch[0]
+        return
 
+    validator = PacketStreamValidator()
+    video_packets: list[FramePacket] = []
     for packet in packets:
-        if validator.validate(packet):
-            state.begin_video()
-        selected, reason, score = state.decide(packet)
-        yield state.row(packet, selected, reason, score, run_id=run_id)
+        starts_new_video = validator.validate(packet)
+        if starts_new_video and video_packets:
+            yield from iter_complete_video_policy_rows(video_packets, spec, run_id=run_id, seed=seed)
+            video_packets = []
+        video_packets.append(packet)
+    if video_packets:
+        yield from iter_complete_video_policy_rows(video_packets, spec, run_id=run_id, seed=seed)
 
 
 def run_policy(

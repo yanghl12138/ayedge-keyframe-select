@@ -9,10 +9,16 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+import peakutils
 import polars as pl
 
 from generate_keyframe_list import write_selected_frame_lists
 from keyframe.input_adapter import FrameMetadata, FramePacket, ManifestAdapter, sha256_file
+from keyframe.keyframe_diff_peak import (
+    convert_frame_to_grayscale,
+    legacy_diffpeak_difference_curve,
+    legacy_diffpeak_peak_indices,
+)
 from keyframe.policy_cli import main as policy_cli_main
 from keyframe.policy_runner import PolicySpec, iter_policy_rows, run_policy
 from keyframe.policy_suite import (
@@ -47,6 +53,41 @@ def packet(video_id: str, frame_index: int, value: int, image_id: int | None = N
             manifest_sha256=MANIFEST_SHA256,
         ),
     )
+
+
+def image_packet(video_id: str, frame_index: int, frame: np.ndarray, image_id: int | None = None) -> FramePacket:
+    base = packet(video_id, frame_index, 0, image_id=image_id)
+    return FramePacket(frame=frame.copy(), metadata=base.metadata)
+
+
+def patterned_frame(block_size: int) -> np.ndarray:
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    if block_size:
+        frame[:block_size, :block_size] = 255
+    return frame
+
+
+def old_reference_diffpeak(frames: list[np.ndarray], threshold: float) -> tuple[list[int], list[bool]]:
+    last_frame: np.ndarray | None = None
+    scores: list[int] = []
+    for frame in frames:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, None, fx=1, fy=1, interpolation=cv2.INTER_AREA)
+        blur_gray = cv2.GaussianBlur(gray, (9, 9), 0.0)
+        if last_frame is None:
+            last_frame = blur_gray
+        diff = cv2.subtract(blur_gray, last_frame)
+        scores.append(int(cv2.countNonZero(diff)))
+
+    keyframe = [False] * len(scores)
+    if keyframe:
+        keyframe[0] = True
+    if scores:
+        y = np.array(scores)
+        base = peakutils.baseline(y, 2)
+        for index in peakutils.indexes(y - base, threshold, min_dist=1):
+            keyframe[int(index)] = True
+    return scores, keyframe
 
 
 def frozen_suite_config(
@@ -99,7 +140,7 @@ def write_ua_fixture(root: Path, *, include_gap: bool = False) -> tuple[Path, Pa
     manifest_path = root / "frames.dev_val.jsonl"
     records = []
     image_id = 1
-    # The first sequence makes the 0.3 and 0.5 DiffPeak references diverge.
+    # The first sequence makes SSIM and interval policies exercise nontrivial rows.
     sequences = ((9, (0, 102, 153, 204)), (10, (0, 30, 60)))
     for video_id, values in sequences:
         for frame_index, value in enumerate(values):
@@ -151,17 +192,44 @@ class PolicyRunnerTest(unittest.TestCase):
     def test_similarity_policies_update_only_after_selection(self) -> None:
         packets = [packet("video_a", 0, 0), packet("video_a", 1, 120), packet("video_a", 2, 130)]
         ssim_rows = run_policy(packets, PolicySpec("ssim", 0.7))
-        diffpeak_rows = run_policy(packets, PolicySpec("reducto_diffpeak", 0.3))
         self.assertEqual([row["selected"] for row in ssim_rows], [True, True, False])
-        self.assertEqual([row["selected"] for row in diffpeak_rows], [True, True, False])
-        self.assertGreater(diffpeak_rows[1]["score"], 0.3)
-        self.assertLess(diffpeak_rows[2]["score"], 0.3)
+
+    def test_diffpeak_threshold_is_peakutils_relative_not_absolute(self) -> None:
+        scores = [0, 2, 0, 5, 0, 10, 0]
+        y = np.array(scores, dtype=float)
+        detrended = y - peakutils.baseline(y, 2)
+
+        self.assertEqual(legacy_diffpeak_peak_indices(scores, 0.3).tolist(), [3, 5])
+        self.assertEqual(peakutils.indexes(detrended, 0.3, min_dist=1, thres_abs=True).tolist(), [1, 3, 5])
+
+    def test_diffpeak_difference_curve_keeps_first_frame_reference(self) -> None:
+        frames = [patterned_frame(size) for size in (0, 1, 1)]
+        scores = legacy_diffpeak_difference_curve(frames)
+        _, first_blur = convert_frame_to_grayscale(frames[0])
+        _, second_blur = convert_frame_to_grayscale(frames[1])
+        _, third_blur = convert_frame_to_grayscale(frames[2])
+        fixed_reference_third = int(cv2.countNonZero(cv2.subtract(third_blur, first_blur)))
+        previous_reference_third = int(cv2.countNonZero(cv2.subtract(third_blur, second_blur)))
+
+        self.assertEqual(scores[0], 0)
+        self.assertEqual(scores[2], fixed_reference_third)
+        self.assertNotEqual(scores[2], previous_reference_third)
+
+    def test_diffpeak_policy_matches_old_whole_video_reference(self) -> None:
+        frames = [patterned_frame(size) for size in (0, 4, 0, 10, 0, 2, 0)]
+        packets = [image_packet("video_a", index, frame) for index, frame in enumerate(frames)]
+        expected_scores, expected_selected = old_reference_diffpeak(frames, 0.3)
+        rows = run_policy(packets, PolicySpec("reducto_diffpeak", 0.3))
+
+        self.assertEqual([row["score"] for row in rows], [float(score) for score in expected_scores])
+        self.assertEqual([row["selected"] for row in rows], expected_selected)
+        self.assertEqual(rows[0]["reason"], "first_frame")
+        self.assertTrue(all(row["reason"].startswith("whole_video_peakutils") for row in rows[1:]))
 
     def test_no_future_frame_can_change_prior_decisions(self) -> None:
         prefix = [packet("video_a", 0, 0), packet("video_a", 1, 120), packet("video_a", 2, 130)]
         changed_future = prefix + [packet("video_a", 3, 255)]
-        for spec in (PolicySpec("ssim", 0.7), PolicySpec("reducto_diffpeak", 0.3)):
-            self.assertEqual(run_policy(prefix, spec), run_policy(changed_future, spec)[: len(prefix)])
+        self.assertEqual(run_policy(prefix, PolicySpec("ssim", 0.7)), run_policy(changed_future, PolicySpec("ssim", 0.7))[: len(prefix)])
 
     def test_empty_and_gapped_inputs_are_explicit(self) -> None:
         self.assertEqual(run_policy([], PolicySpec("all_frames")), [])
@@ -347,26 +415,38 @@ class PolicySuiteTest(unittest.TestCase):
                 self.assertEqual((output_dir / f"{policy_id}.jsonl").read_bytes(), single_output.read_bytes())
 
             diffpeak_03 = [json.loads(line) for line in (output_dir / "reducto_diffpeak_0.3.jsonl").read_text().splitlines()]
-            diffpeak_05 = [json.loads(line) for line in (output_dir / "reducto_diffpeak_0.5.jsonl").read_text().splitlines()]
-            self.assertEqual([row["selected"] for row in diffpeak_03[:4]], [True, True, False, True])
-            self.assertEqual([row["selected"] for row in diffpeak_05[:4]], [True, False, True, False])
+            first_video_frames = [
+                cv2.imread(str(image_root / "MVI_00009" / f"img{frame_index + 1:05d}.jpg"))
+                for frame_index in range(4)
+            ]
+            self.assertTrue(all(frame is not None for frame in first_video_frames))
+            expected_scores, expected_selected = old_reference_diffpeak(first_video_frames, 0.3)
+            self.assertEqual([row["score"] for row in diffpeak_03[:4]], [float(score) for score in expected_scores])
+            self.assertEqual([row["selected"] for row in diffpeak_03[:4]], expected_selected)
 
             summary = json.loads((output_dir / "suite_summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["source_manifest_sha256"], sha256_file(manifest_path))
             self.assertEqual(summary["source_config_sha256"], sha256_file(config_path))
             self.assertEqual(summary["git_commit"], TEST_GIT_COMMIT)
             self.assertEqual(summary["policy_count"], 10)
+            diffpeak_summary = next(item for item in summary["policies"] if item["policy_id"] == "reducto_diffpeak_0.3")
+            self.assertEqual(diffpeak_summary["algorithm"]["selection_scope"], "whole_video")
+            self.assertEqual(diffpeak_summary["algorithm"]["reference"], "fixed_first_frame_per_video")
+            self.assertEqual(diffpeak_summary["algorithm"]["threshold_semantics"], "PeakUtils relative normalized threshold")
             self.assertTrue(all(item["row_count"] == 7 for item in summary["policies"]))
             self.assertTrue(all(item["output_sha256"] == sha256_file(output_dir / item["output_file"]) for item in summary["policies"]))
 
     def test_suite_is_deterministic_and_engine_keeps_only_policy_references(self) -> None:
-        engine = SuiteDecisionEngine([PolicySpec("ssim", 0.5), PolicySpec("reducto_diffpeak", 0.3)])
+        with self.assertRaisesRegex(ValueError, "whole-video policies"):
+            SuiteDecisionEngine([PolicySpec("ssim", 0.5), PolicySpec("reducto_diffpeak", 0.3)])
+
+        engine = SuiteDecisionEngine([PolicySpec("ssim", 0.5)])
         for frame_index in range(100):
             engine.process(packet("state", frame_index, (frame_index * 17) % 256, image_id=frame_index + 1))
             self.assertLessEqual(engine.image_policy_reference_count, engine.image_policy_count)
-            self.assertLessEqual(engine.image_policy_reference_count, 2)
+            self.assertLessEqual(engine.image_policy_reference_count, 1)
         engine.process(packet("next", 0, 0, image_id=101))
-        self.assertEqual(engine.image_policy_reference_count, 2)
+        self.assertEqual(engine.image_policy_reference_count, 1)
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
