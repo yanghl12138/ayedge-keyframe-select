@@ -90,7 +90,7 @@ class SuiteDecisionEngine:
     @property
     def image_policy_reference_count(self) -> int:
         """Number of retained decoded references, at most one per image policy."""
-        return sum(state.selected_reference is not None for state in self._states)
+        return sum(state.image_reference is not None for state in self._states)
 
     @property
     def image_policy_count(self) -> int:

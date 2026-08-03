@@ -19,11 +19,12 @@ from .keyframe_diff_peak import legacy_diffpeak_keyframe_mask
 
 SCHEMA_VERSION = "aye-edge-video-v1"
 SEED = 42
-PolicyFamily = Literal["all_frames", "fixed_interval", "ssim", "reducto_diffpeak"]
+PolicyFamily = Literal["all_frames", "fixed_interval", "ssim", "ssim_frame2frame", "reducto_diffpeak"]
 FROZEN_INTERVALS = frozenset((2, 4, 8))
 FROZEN_SIMILARITY_THRESHOLDS = frozenset((0.5, 0.6, 0.7))
 FROZEN_DIFFPEAK_THRESHOLDS = frozenset((0.3, 0.5, 0.7))
 WHOLE_VIDEO_POLICY_FAMILIES = frozenset(("reducto_diffpeak",))
+SSIM_FRAME2FRAME_POLICY_SCHEMA_VERSION = "aye-edge-ssim-frame2frame-policy-v1"
 
 
 @dataclass(frozen=True)
@@ -43,11 +44,13 @@ class PolicySpec:
                 raise ValueError("fixed_interval value must be a positive integer")
             if int(self.value) not in FROZEN_INTERVALS:
                 raise ValueError(f"fixed_interval value must be one of {sorted(FROZEN_INTERVALS)}")
-        elif self.family == "ssim" and self.value not in FROZEN_SIMILARITY_THRESHOLDS:
-            raise ValueError(f"ssim threshold must be one of {sorted(FROZEN_SIMILARITY_THRESHOLDS)}")
+        elif self.family in ("ssim", "ssim_frame2frame") and self.value not in FROZEN_SIMILARITY_THRESHOLDS:
+            raise ValueError(
+                f"{self.family} threshold must be one of {sorted(FROZEN_SIMILARITY_THRESHOLDS)}"
+            )
         elif self.family == "reducto_diffpeak" and self.value not in FROZEN_DIFFPEAK_THRESHOLDS:
             raise ValueError(f"reducto_diffpeak threshold must be one of {sorted(FROZEN_DIFFPEAK_THRESHOLDS)}")
-        elif self.family not in ("fixed_interval", "ssim", "reducto_diffpeak"):
+        elif self.family not in ("fixed_interval", "ssim", "ssim_frame2frame", "reducto_diffpeak"):
             raise ValueError(f"unknown policy family: {self.family}")
 
     @property
@@ -87,6 +90,14 @@ def build_config_sha256(spec: PolicySpec, seed: int = SEED) -> str:
                 "execution": "offline_complete_video",
             }
         )
+    elif spec.family == "ssim_frame2frame":
+        config.update(
+            {
+                "policy_semantics_schema_version": SSIM_FRAME2FRAME_POLICY_SCHEMA_VERSION,
+                "comparison_reference": "previous_source_frame",
+                "reference_update": "every_source_frame",
+            }
+        )
     return _canonical_sha256(config)
 
 
@@ -107,6 +118,15 @@ def policy_algorithm_metadata(spec: PolicySpec) -> dict[str, Any]:
         return {
             "selection_scope": "streaming_causal",
             "reference": "most_recently_selected_keyframe",
+            "algorithm": "cv2 grayscale SSIM below threshold",
+            "first_frame_selected": True,
+        }
+    if spec.family == "ssim_frame2frame":
+        return {
+            "policy_semantics_schema_version": SSIM_FRAME2FRAME_POLICY_SCHEMA_VERSION,
+            "selection_scope": "streaming_causal",
+            "reference": "previous_source_frame",
+            "reference_update": "every_source_frame",
             "algorithm": "cv2 grayscale SSIM below threshold",
             "first_frame_selected": True,
         }
@@ -195,13 +215,21 @@ class PolicyDecisionState:
         self.seed = seed
         self.config_sha256 = build_config_sha256(spec, seed)
         self.selected_reference: np.ndarray | None = None
+        self.previous_source_reference: np.ndarray | None = None
 
     @property
     def retains_image_reference(self) -> bool:
-        return self.spec.family == "ssim"
+        return self.spec.family in ("ssim", "ssim_frame2frame")
+
+    @property
+    def image_reference(self) -> np.ndarray | None:
+        if self.spec.family == "ssim_frame2frame":
+            return self.previous_source_reference
+        return self.selected_reference
 
     def begin_video(self) -> None:
         self.selected_reference = None
+        self.previous_source_reference = None
 
     def decide(self, packet: FramePacket) -> tuple[bool, str, float | None]:
         metadata = packet.metadata
@@ -218,21 +246,31 @@ class PolicyDecisionState:
             reason = "interval" if selected else "interval_skip"
         elif self.spec.family == "reducto_diffpeak":
             raise RuntimeError("reducto_diffpeak requires complete-video processing")
-        else:
+        elif self.spec.family == "ssim":
             if self.selected_reference is None:
                 raise AssertionError("contiguous video validation must establish a selected reference")
             score = _ssim_score(self.selected_reference, packet.frame)
             selected = score < float(self.spec.value)
             reason = "similarity_below_threshold" if selected else "similarity_at_or_above_threshold"
+        elif self.spec.family == "ssim_frame2frame":
+            if self.previous_source_reference is None:
+                raise AssertionError("contiguous video validation must establish a previous source-frame reference")
+            score = _ssim_score(self.previous_source_reference, packet.frame)
+            selected = score < float(self.spec.value)
+            reason = "similarity_below_threshold" if selected else "similarity_at_or_above_threshold"
+        else:
+            raise AssertionError(f"unsupported streaming policy family: {self.spec.family}")
 
-        if self.retains_image_reference and selected:
+        if self.spec.family == "ssim" and selected:
             self.selected_reference = packet.frame
+        elif self.spec.family == "ssim_frame2frame":
+            self.previous_source_reference = packet.frame
         return selected, reason, score
 
     def row(self, packet: FramePacket, selected: bool, reason: str, score: float | None, *, run_id: str | None) -> dict[str, Any]:
         metadata = packet.metadata
         resolved_run_id = run_id or f"{self.spec.policy_id}-{metadata.manifest_sha256[:12]}-{self.config_sha256[:12]}"
-        return {
+        row = {
             "schema_version": SCHEMA_VERSION,
             "run_id": resolved_run_id,
             "dataset": metadata.dataset,
@@ -255,6 +293,15 @@ class PolicyDecisionState:
             "input_source_path": metadata.source_path,
             "input_fps": metadata.fps,
         }
+        if self.spec.family == "ssim_frame2frame":
+            row.update(
+                {
+                    "policy_semantics_schema_version": SSIM_FRAME2FRAME_POLICY_SCHEMA_VERSION,
+                    "comparison_reference": "previous_source_frame",
+                    "reference_update": "every_source_frame",
+                }
+            )
+        return row
 
 
 def iter_complete_video_policy_rows(

@@ -17,7 +17,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--policy",
         required=True,
-        choices=("all_frames", "fixed_interval", "ssim", "reducto_diffpeak"),
+        choices=("all_frames", "fixed_interval", "ssim", "ssim_frame2frame", "reducto_diffpeak"),
     )
     parser.add_argument("--value", type=float, help="interval or threshold; omitted only for all_frames")
     parser.add_argument("--run-id", help="stable experiment run identifier; deterministic default when omitted")

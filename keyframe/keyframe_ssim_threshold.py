@@ -13,14 +13,15 @@ class KeyFrameSSIMThreshold(KeyFrameDetector):
         Args:
             video_path (Path): video path
             threshold (float): ssim threshold [0.0, 1.0]
-            frame2frame: Deprecated legacy argument. New policy manifests always
-                compare with the most recently selected frame.
+            frame2frame: Deprecated legacy argument. Manifest-backed
+                frame-to-frame selection is available as the separate
+                ``ssim_frame2frame`` policy.
         """
         assert 0.0 <= threshold <= 1.0, "threshold must be in [0.0, 1.0]"
         super().__init__(input_adapter)
         self.threshold = threshold
         if frame2frame:
-            raise ValueError("frame2frame=True is non-causal for the frozen policy protocol")
+            raise ValueError("frame2frame=True is unsupported here; use the ssim_frame2frame policy runner")
         
     
     def find_keyframes(self) -> pl.DataFrame:

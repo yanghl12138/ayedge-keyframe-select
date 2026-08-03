@@ -20,7 +20,14 @@ from keyframe.keyframe_diff_peak import (
     legacy_diffpeak_peak_indices,
 )
 from keyframe.policy_cli import main as policy_cli_main
-from keyframe.policy_runner import PolicySpec, iter_policy_rows, run_policy
+from keyframe.policy_runner import (
+    SSIM_FRAME2FRAME_POLICY_SCHEMA_VERSION,
+    PolicySpec,
+    build_config_sha256,
+    iter_policy_rows,
+    policy_algorithm_metadata,
+    run_policy,
+)
 from keyframe.policy_suite import (
     FROZEN_NON_ALL_FRAMES_POLICY_IDS,
     FROZEN_POLICY_IDS,
@@ -193,6 +200,49 @@ class PolicyRunnerTest(unittest.TestCase):
         packets = [packet("video_a", 0, 0), packet("video_a", 1, 120), packet("video_a", 2, 130)]
         ssim_rows = run_policy(packets, PolicySpec("ssim", 0.7))
         self.assertEqual([row["selected"] for row in ssim_rows], [True, True, False])
+
+    def test_ssim_frame2frame_selects_first_frame_and_advances_after_skips(self) -> None:
+        packets = [packet("video_a", frame_index, value) for frame_index, value in enumerate((0, 1, 2, 3))]
+        rows = run_policy(packets, PolicySpec("ssim_frame2frame", 0.7))
+
+        self.assertEqual([row["selected"] for row in rows], [True, False, False, False])
+        self.assertEqual(rows[0]["reason"], "first_frame")
+        self.assertGreater(rows[2]["score"], 0.7)
+        self.assertEqual(rows[2]["comparison_reference"], "previous_source_frame")
+        self.assertEqual(rows[2]["reference_update"], "every_source_frame")
+
+    def test_ssim_frame2frame_is_causal(self) -> None:
+        prefix = [packet("video_a", frame_index, value) for frame_index, value in enumerate((0, 1, 2))]
+        changed_future = prefix + [packet("video_a", 3, 255)]
+        spec = PolicySpec("ssim_frame2frame", 0.7)
+
+        self.assertEqual(run_policy(prefix, spec), run_policy(changed_future, spec)[: len(prefix)])
+
+    def test_ssim_frame2frame_has_distinct_identity_and_metadata(self) -> None:
+        static_spec = PolicySpec("ssim", 0.7)
+        frame2frame_spec = PolicySpec("ssim_frame2frame", 0.7)
+        metadata = policy_algorithm_metadata(frame2frame_spec)
+        rows = run_policy([packet("video_a", 0, 0), packet("video_a", 1, 1)], frame2frame_spec)
+
+        self.assertEqual(frame2frame_spec.policy_id, "ssim_frame2frame_0.7")
+        self.assertNotEqual(frame2frame_spec.policy_id, static_spec.policy_id)
+        self.assertNotEqual(build_config_sha256(frame2frame_spec), build_config_sha256(static_spec))
+        self.assertEqual(metadata["policy_semantics_schema_version"], SSIM_FRAME2FRAME_POLICY_SCHEMA_VERSION)
+        self.assertEqual(metadata["reference"], "previous_source_frame")
+        self.assertEqual(metadata["reference_update"], "every_source_frame")
+        self.assertTrue(all(row["policy_family"] == "ssim_frame2frame" for row in rows))
+        self.assertTrue(all(row["policy_semantics_schema_version"] == SSIM_FRAME2FRAME_POLICY_SCHEMA_VERSION for row in rows))
+
+    def test_static_ssim_behavior_and_config_hash_are_unchanged(self) -> None:
+        packets = [packet("video_a", frame_index, value) for frame_index, value in enumerate((0, 1, 2, 3))]
+        rows = run_policy(packets, PolicySpec("ssim", 0.7))
+
+        self.assertEqual([row["selected"] for row in rows], [True, False, True, False])
+        self.assertEqual(
+            build_config_sha256(PolicySpec("ssim", 0.7)),
+            "941fc30c6589ee967c7c70eb79846c5e758e53372da692674c3b8e9c37ae2221",
+        )
+        self.assertTrue(all("policy_semantics_schema_version" not in row for row in rows))
 
     def test_diffpeak_threshold_is_peakutils_relative_not_absolute(self) -> None:
         scores = [0, 2, 0, 5, 0, 10, 0]

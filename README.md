@@ -31,6 +31,15 @@ reference, builds a `cv2.subtract` plus `countNonZero` difference curve, runs
 normalized threshold semantics. Empty inputs produce an empty JSONL, while
 non-empty videos must begin at frame zero and have contiguous frame indices.
 
+`ssim_frame2frame` is a separate supplemental reference-update-rule ablation
+with the same permitted thresholds. It compares each frame only with the
+immediately preceding source frame and advances that reference after every
+source frame, whether selected or skipped. Its decision rows retain the common
+`aye-edge-video-v1` schema for evaluator compatibility while adding the
+`aye-edge-ssim-frame2frame-policy-v1` policy-semantics schema and
+`previous_source_frame` metadata. It is not part of the frozen P13/P33 suite
+and must be generated into a separate output namespace.
+
 ## Production Frozen Suites
 
 The UA-DETRAC `dev_val` and ImageNet VID `val` production suites run all ten
