@@ -1,0 +1,19 @@
+{
+  "schema_version": "aye-edge-keyframe-suite-config-v1",
+  "suite_id": "ua_detrac_dev_val_ssim_frame2frame_20260803",
+  "manifest": "/home/yang/datasets/converted/ua_detrac/vehicle/manifests/frames.dev_val.jsonl",
+  "image_root": "/home/yang/datasets/UA-DETRAC/DETRAC-Images/DETRAC-Images",
+  "dataset": "ua_detrac",
+  "split": "dev_val",
+  "output_dir": "outputs/ua_detrac_dev_val_ssim_frame2frame_20260803",
+  "seed": 42,
+  "expected_manifest_sha256": "be9285be75d11586e03762d263eacee955fa5c1e51485f8565d71b5634f8fef1",
+  "expected_row_count": 17417,
+  "expected_video_count": 12,
+  "parallel_workers": 8,
+  "policies": [
+    {"family": "ssim_frame2frame", "value": 0.5},
+    {"family": "ssim_frame2frame", "value": 0.6},
+    {"family": "ssim_frame2frame", "value": 0.7}
+  ]
+}

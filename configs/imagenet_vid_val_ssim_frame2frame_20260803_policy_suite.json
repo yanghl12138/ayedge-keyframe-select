@@ -1,0 +1,19 @@
+{
+  "schema_version": "aye-edge-keyframe-suite-config-v1",
+  "suite_id": "imagenet_vid_val_ssim_frame2frame_20260803",
+  "manifest": "/home/yang/datasets/converted/imagenet_vid/manifests/frames.val.jsonl",
+  "image_root": "/home/yang/datasets/ILSVRC2015/Data/VID",
+  "dataset": "imagenet_vid",
+  "split": "val",
+  "output_dir": "outputs/imagenet_vid_val_ssim_frame2frame_20260803",
+  "seed": 42,
+  "expected_manifest_sha256": "d8a5f74c756c7538cd9d8937b9dfd535b32597c52e3b5100b3cbc697f54a8388",
+  "expected_row_count": 176126,
+  "expected_video_count": 555,
+  "parallel_workers": 8,
+  "policies": [
+    {"family": "ssim_frame2frame", "value": 0.5},
+    {"family": "ssim_frame2frame", "value": 0.6},
+    {"family": "ssim_frame2frame", "value": 0.7}
+  ]
+}

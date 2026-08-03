@@ -35,6 +35,15 @@ VALIDATION_SUITE_DATASET_SPLITS = frozenset((("ua_detrac", "dev_val"), ("imagene
 TRAINING_CALIBRATION_SUITE_DATASET_SPLITS = frozenset(
     (("ua_detrac", "dev_train"), ("imagenet_vid", "train"))
 )
+SSIM_FRAME2FRAME_SUITE_DATASET_SPLITS = frozenset(
+    (
+        ("ua_detrac", "dev_train"),
+        ("ua_detrac", "dev_val"),
+        ("ua_detrac", "test"),
+        ("imagenet_vid", "train"),
+        ("imagenet_vid", "val"),
+    )
+)
 
 
 def frozen_policy_specs() -> tuple[PolicySpec, ...]:
@@ -48,6 +57,14 @@ def frozen_policy_specs() -> tuple[PolicySpec, ...]:
 
 FROZEN_POLICY_IDS = tuple(spec.policy_id for spec in frozen_policy_specs())
 FROZEN_NON_ALL_FRAMES_POLICY_IDS = FROZEN_POLICY_IDS[1:]
+FROZEN_SSIM_FRAME2FRAME_POLICY_IDS = tuple(
+    PolicySpec("ssim_frame2frame", value).policy_id for value in sorted(FROZEN_SIMILARITY_THRESHOLDS)
+)
+_ALLOWED_SUITE_DATASET_SPLITS = {
+    FROZEN_POLICY_IDS: VALIDATION_SUITE_DATASET_SPLITS,
+    FROZEN_NON_ALL_FRAMES_POLICY_IDS: TRAINING_CALIBRATION_SUITE_DATASET_SPLITS,
+    FROZEN_SSIM_FRAME2FRAME_POLICY_IDS: SSIM_FRAME2FRAME_SUITE_DATASET_SPLITS,
+}
 
 
 @dataclass(frozen=True)
@@ -144,10 +161,11 @@ def _parse_policies(raw_policies: Any) -> tuple[PolicySpec, ...]:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid suite config policy {index}: {exc}") from exc
     policy_ids = tuple(spec.policy_id for spec in specs)
-    if policy_ids not in (FROZEN_POLICY_IDS, FROZEN_NON_ALL_FRAMES_POLICY_IDS):
+    if policy_ids not in _ALLOWED_SUITE_DATASET_SPLITS:
         raise ValueError(
             "suite config policies must be exactly one frozen ordered set: "
-            f"all policies {list(FROZEN_POLICY_IDS)} or non-All-Frames policies {list(FROZEN_NON_ALL_FRAMES_POLICY_IDS)}"
+            f"all policies {list(FROZEN_POLICY_IDS)}, non-All-Frames policies {list(FROZEN_NON_ALL_FRAMES_POLICY_IDS)}, "
+            f"or SSIM-F2F policies {list(FROZEN_SSIM_FRAME2FRAME_POLICY_IDS)}"
         )
     return tuple(specs)
 
@@ -182,10 +200,8 @@ def load_suite_config(config_path: Path) -> SuiteConfig:
     dataset = _require_string(config, "dataset")
     split = _require_string(config, "split")
     dataset_split = (dataset, split)
-    if tuple(spec.policy_id for spec in policies) == FROZEN_POLICY_IDS:
-        allowed_dataset_splits = VALIDATION_SUITE_DATASET_SPLITS
-    else:
-        allowed_dataset_splits = TRAINING_CALIBRATION_SUITE_DATASET_SPLITS
+    policy_ids = tuple(spec.policy_id for spec in policies)
+    allowed_dataset_splits = _ALLOWED_SUITE_DATASET_SPLITS[policy_ids]
     if dataset_split not in allowed_dataset_splits:
         raise ValueError(
             f"suite config dataset/split {dataset_split!r} is not allowed for the selected frozen policy set; "

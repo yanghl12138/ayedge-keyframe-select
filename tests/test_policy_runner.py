@@ -31,6 +31,7 @@ from keyframe.policy_runner import (
 from keyframe.policy_suite import (
     FROZEN_NON_ALL_FRAMES_POLICY_IDS,
     FROZEN_POLICY_IDS,
+    FROZEN_SSIM_FRAME2FRAME_POLICY_IDS,
     SuiteConfig,
     SuiteDecisionEngine,
     load_suite_config,
@@ -134,6 +135,30 @@ def frozen_suite_config(
         config["expected_manifest_sha256"] = expected_manifest_sha256
     if expected_row_count is not None:
         config["expected_row_count"] = expected_row_count
+    return config
+
+
+def ssim_frame2frame_suite_config(
+    manifest: Path,
+    image_root: Path,
+    output_dir: Path,
+    *,
+    dataset: str,
+    split: str,
+) -> dict[str, object]:
+    config = frozen_suite_config(
+        manifest,
+        image_root,
+        output_dir,
+        dataset=dataset,
+        split=split,
+    )
+    config["suite_id"] = f"test_{dataset}_{split}_ssim_frame2frame"
+    config["policies"] = [
+        {"family": "ssim_frame2frame", "value": 0.5},
+        {"family": "ssim_frame2frame", "value": 0.6},
+        {"family": "ssim_frame2frame", "value": 0.7},
+    ]
     return config
 
 
@@ -576,6 +601,55 @@ class PolicySuiteTest(unittest.TestCase):
             calibration_config["split"] = "val"
             config_path.write_text(json.dumps(calibration_config), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "not allowed"):
+                load_suite_config(config_path)
+
+    def test_config_accepts_only_declared_ssim_frame2frame_suite_pairs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_ua_fixture(root)
+            config_path = root / "suite.json"
+            allowed_pairs = (
+                ("ua_detrac", "dev_train"),
+                ("ua_detrac", "dev_val"),
+                ("ua_detrac", "test"),
+                ("imagenet_vid", "train"),
+                ("imagenet_vid", "val"),
+            )
+            for dataset, split in allowed_pairs:
+                config_path.write_text(
+                    json.dumps(
+                        ssim_frame2frame_suite_config(
+                            manifest_path,
+                            image_root,
+                            root / "output",
+                            dataset=dataset,
+                            split=split,
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                loaded = load_suite_config(config_path)
+                self.assertEqual(tuple(spec.policy_id for spec in loaded.policies), FROZEN_SSIM_FRAME2FRAME_POLICY_IDS)
+                self.assertEqual((loaded.dataset, loaded.split), (dataset, split))
+
+            rejected = ssim_frame2frame_suite_config(
+                manifest_path,
+                image_root,
+                root / "output",
+                dataset="imagenet_vid",
+                split="test",
+            )
+            config_path.write_text(json.dumps(rejected), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not allowed"):
+                load_suite_config(config_path)
+
+            rejected["policies"] = [
+                {"family": "ssim", "value": 0.5},
+                {"family": "ssim_frame2frame", "value": 0.6},
+                {"family": "ssim_frame2frame", "value": 0.7},
+            ]
+            config_path.write_text(json.dumps(rejected), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "frozen ordered set"):
                 load_suite_config(config_path)
 
             config_path.write_text(
