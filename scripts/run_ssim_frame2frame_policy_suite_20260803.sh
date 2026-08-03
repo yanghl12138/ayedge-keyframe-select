@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 script_path="$repo_root/scripts/$(basename "${BASH_SOURCE[0]}")"
+uv_command=(/home/kokomi/.local/bin/uv run --no-sync)
 suite_key=""
 mode="--print-screen-command"
 
@@ -61,7 +62,7 @@ require_no_screen() {
 }
 
 validate_config() {
-  uv run python - "$config_path" <<'PY'
+  "${uv_command[@]}" python - "$config_path" <<'PY'
 from pathlib import Path
 import sys
 
@@ -99,7 +100,7 @@ PY
 }
 
 output_dir_from_config() {
-  uv run python - "$config_path" <<'PY'
+  "${uv_command[@]}" python - "$config_path" <<'PY'
 from pathlib import Path
 import sys
 from keyframe.policy_suite import load_suite_config
@@ -156,7 +157,7 @@ run_foreground() {
     validate_config
   } | tee "$log_path"
 
-  local command=(uv run python -m keyframe.policy_suite_parallel_cli --config "$config_path")
+  local command=("${uv_command[@]}" python -m keyframe.policy_suite_parallel_cli --config "$config_path")
   printf 'command=' | tee -a "$log_path"
   printf '%q ' "${command[@]}" | tee -a "$log_path"
   printf '\n' | tee -a "$log_path"

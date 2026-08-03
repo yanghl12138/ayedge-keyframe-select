@@ -16,7 +16,7 @@ import numpy as np
 
 import keyframe.policy_suite_parallel as parallel_module
 from keyframe.input_adapter import ManifestAdapter, sha256_file
-from keyframe.policy_suite import FROZEN_NON_ALL_FRAMES_POLICY_IDS, load_suite_config, run_suite
+from keyframe.policy_suite import FROZEN_NON_ALL_FRAMES_POLICY_IDS, LaunchGitProvenance, load_suite_config, run_suite
 from keyframe.policy_suite_parallel import (
     ShardTask,
     VideoShard,
@@ -300,7 +300,10 @@ def source_staging_from_shards(
 class PolicySuiteParallelTest(unittest.TestCase):
     def run_serial_suite(self, config_path: Path) -> Path:
         config = load_suite_config(config_path)
-        with patch("keyframe.policy_suite.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
+        with patch(
+            "keyframe.policy_suite.capture_launch_git_provenance",
+            return_value=LaunchGitProvenance(commit=TEST_GIT_COMMIT, status_porcelain=""),
+        ):
             return run_suite(config)
 
     def run_parallel_suite(
@@ -313,9 +316,13 @@ class PolicySuiteParallelTest(unittest.TestCase):
         resume_source_staging_dir: Path | None = None,
         resume_source_config: Path | None = None,
         resume_source_git_commit: str | None = None,
+        git_status_porcelain: str = "",
     ) -> Path:
         config = load_suite_config(config_path)
-        with patch("keyframe.policy_suite_parallel.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
+        with patch(
+            "keyframe.policy_suite_parallel.capture_launch_git_provenance",
+            return_value=LaunchGitProvenance(commit=TEST_GIT_COMMIT, status_porcelain=git_status_porcelain),
+        ):
             return run_parallel_suite(
                 config,
                 worker_count=worker_count,
@@ -351,7 +358,7 @@ class PolicySuiteParallelTest(unittest.TestCase):
             )
 
             serial_output = self.run_serial_suite(serial_config_path)
-            parallel_output = self.run_parallel_suite(parallel_config_path)
+            parallel_output = self.run_parallel_suite(parallel_config_path, git_status_porcelain="?? inputs/\n M uv.lock\n")
 
             for policy_id in FROZEN_NON_ALL_FRAMES_POLICY_IDS:
                 self.assertEqual(
@@ -365,6 +372,7 @@ class PolicySuiteParallelTest(unittest.TestCase):
 
             summary = json.loads((parallel_output / "suite_summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["git_commit"], TEST_GIT_COMMIT)
+            self.assertEqual(summary["git_status_porcelain"], "?? inputs/\n M uv.lock\n")
             self.assertEqual(summary["source_row_count"], row_count)
             self.assertEqual(summary["source_video_count"], 6)
             self.assertEqual(summary["expected_source_video_count"], 6)

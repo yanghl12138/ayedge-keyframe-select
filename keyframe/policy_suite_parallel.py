@@ -32,7 +32,7 @@ from .policy_suite import (
     _flush_and_close,
     _summary,
     _write_json_line,
-    capture_launch_git_commit,
+    capture_launch_git_provenance,
     load_suite_config,
 )
 
@@ -1368,7 +1368,8 @@ def run_parallel_suite(
     """Generate a frozen suite by disjoint complete-video workers."""
     progress_interval = _validate_progress_log_seconds(progress_log_seconds)
     logger = _progress_logger()
-    launch_git_commit = capture_launch_git_commit()
+    launch_git_provenance = capture_launch_git_provenance()
+    launch_git_commit = launch_git_provenance.commit
     resolved_worker_count = _resolve_parallel_worker_count(
         config,
         worker_count,
@@ -1485,7 +1486,7 @@ def run_parallel_suite(
             stats,
             publish_dir,
             adapter.manifest_sha256,
-            launch_git_commit,
+            launch_git_provenance,
             source_video_count=source_video_count,
         )
         summary["parallelization"] = {

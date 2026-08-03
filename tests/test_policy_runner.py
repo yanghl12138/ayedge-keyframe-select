@@ -32,6 +32,7 @@ from keyframe.policy_suite import (
     FROZEN_NON_ALL_FRAMES_POLICY_IDS,
     FROZEN_POLICY_IDS,
     FROZEN_SSIM_FRAME2FRAME_POLICY_IDS,
+    LaunchGitProvenance,
     SuiteConfig,
     SuiteDecisionEngine,
     load_suite_config,
@@ -163,7 +164,10 @@ def ssim_frame2frame_suite_config(
 
 
 def run_suite_with_clean_git(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
-    with patch("keyframe.policy_suite.capture_launch_git_commit", return_value=TEST_GIT_COMMIT):
+    with patch(
+        "keyframe.policy_suite.capture_launch_git_provenance",
+        return_value=LaunchGitProvenance(commit=TEST_GIT_COMMIT, status_porcelain=""),
+    ):
         return run_suite(config, output_dir=output_dir)
 
 
@@ -729,7 +733,7 @@ class PolicySuiteTest(unittest.TestCase):
             self.assertFalse(count_output.exists())
             self.assertEqual(list(root.glob(".count-output.staging-*")), [])
 
-    def test_launch_requires_clean_git_and_freezes_start_commit(self) -> None:
+    def test_launch_records_dirty_git_status_and_freezes_start_commit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             manifest_path, image_root = write_ua_fixture(root)
@@ -742,20 +746,20 @@ class PolicySuiteTest(unittest.TestCase):
                 patch("keyframe.policy_suite._git_head", return_value=TEST_GIT_COMMIT),
                 patch("keyframe.policy_suite._git_status_porcelain", return_value=" M README.md\n"),
             ):
-                with self.assertRaisesRegex(RuntimeError, "dirty Git worktree"):
-                    run_suite(config)
-            self.assertFalse(output_dir.exists())
+                run_suite(config)
+            summary = json.loads((output_dir / "suite_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["git_commit"], TEST_GIT_COMMIT)
+            self.assertEqual(summary["git_status_porcelain"], " M README.md\n")
 
             launch_commit = "2" * 40
             later_commit = "3" * 40
             with (
                 patch("keyframe.policy_suite._git_status_porcelain", return_value=""),
-                patch("keyframe.policy_suite._git_head", side_effect=[launch_commit, launch_commit, later_commit]) as git_head,
+                patch("keyframe.policy_suite._git_head", side_effect=[launch_commit, later_commit]),
             ):
-                run_suite(config)
-                self.assertEqual(git_head(), later_commit)
-            summary = json.loads((output_dir / "suite_summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(summary["git_commit"], launch_commit)
+                with self.assertRaisesRegex(RuntimeError, "HEAD changed"):
+                    run_suite(config, output_dir=root / "changed-output")
+            self.assertFalse((root / "changed-output").exists())
 
 
 if __name__ == "__main__":

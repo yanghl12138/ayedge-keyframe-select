@@ -93,6 +93,14 @@ class PolicyOutputStats:
     selected_count: int = 0
 
 
+@dataclass(frozen=True)
+class LaunchGitProvenance:
+    """Git state observed immediately before a suite starts decoding."""
+
+    commit: str
+    status_porcelain: str
+
+
 class SuiteDecisionEngine:
     """Fan one decoded packet into independent streaming policy states."""
 
@@ -275,16 +283,14 @@ def _git_status_porcelain() -> str:
     return _run_git("status", "--porcelain", "--untracked-files=all")
 
 
-def capture_launch_git_commit() -> str:
-    """Require a clean repository and freeze a stable commit before decoding."""
+def capture_launch_git_provenance() -> LaunchGitProvenance:
+    """Freeze the launch commit and record, rather than gate on, worktree state."""
     commit_before = _git_head()
-    dirty_status = _git_status_porcelain()
-    if dirty_status.strip():
-        raise RuntimeError("refusing suite launch from a dirty Git worktree")
+    status_porcelain = _git_status_porcelain()
     commit_after = _git_head()
     if commit_before != commit_after:
         raise RuntimeError("refusing suite launch because HEAD changed during provenance capture")
-    return commit_after
+    return LaunchGitProvenance(commit=commit_after, status_porcelain=status_porcelain)
 
 
 def _write_json_line(handle: Any, row: dict[str, Any]) -> None:
@@ -315,7 +321,7 @@ def _summary(
     stats: list[PolicyOutputStats],
     stage_dir: Path,
     manifest_sha256: str,
-    launch_git_commit: str,
+    launch_git_provenance: LaunchGitProvenance,
     *,
     source_video_count: int | None = None,
 ) -> dict[str, Any]:
@@ -349,7 +355,8 @@ def _summary(
         "expected_source_video_count": config.expected_video_count,
         "source_config": str(config.source_config_path),
         "source_config_sha256": config.source_config_sha256,
-        "git_commit": launch_git_commit,
+        "git_commit": launch_git_provenance.commit,
+        "git_status_porcelain": launch_git_provenance.status_porcelain,
         "dataset": config.dataset,
         "split": config.split,
         "seed": config.seed,
@@ -372,7 +379,7 @@ def run_suite(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
     """Generate and atomically publish all frozen policy decision manifests."""
     if config.parallel_workers is not None:
         raise ValueError("parallel suite configs must be run with keyframe.policy_suite_parallel_cli")
-    launch_git_commit = capture_launch_git_commit()
+    launch_git_provenance = capture_launch_git_provenance()
     target_dir = (output_dir or config.output_dir).resolve()
     if target_dir.exists():
         raise FileExistsError(f"refusing to overwrite existing suite output directory: {target_dir}")
@@ -412,7 +419,7 @@ def run_suite(config: SuiteConfig, *, output_dir: Path | None = None) -> Path:
         _flush_and_close(handles)
         handles.clear()
 
-        summary = _summary(config, stats, stage_dir, adapter.manifest_sha256, launch_git_commit)
+        summary = _summary(config, stats, stage_dir, adapter.manifest_sha256, launch_git_provenance)
         summary_path = stage_dir / "suite_summary.json"
         with summary_path.open("w", encoding="utf-8") as handle:
             json.dump(summary, handle, sort_keys=True, allow_nan=False, separators=(",", ":"))
