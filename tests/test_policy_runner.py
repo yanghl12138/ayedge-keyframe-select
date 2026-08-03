@@ -511,6 +511,39 @@ class PolicySuiteTest(unittest.TestCase):
             self.assertTrue(all(item["row_count"] == 7 for item in summary["policies"]))
             self.assertTrue(all(item["output_sha256"] == sha256_file(output_dir / item["output_file"]) for item in summary["policies"]))
 
+    def test_suite_summary_reports_the_selected_ssim_reference_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            manifest_path, image_root = write_ua_fixture(root)
+            static_config_path = root / "static-suite.json"
+            f2f_config_path = root / "f2f-suite.json"
+            static_config_path.write_text(
+                json.dumps(frozen_suite_config(manifest_path, image_root, root / "static-output")),
+                encoding="utf-8",
+            )
+            f2f_config_path.write_text(
+                json.dumps(
+                    ssim_frame2frame_suite_config(
+                        manifest_path,
+                        image_root,
+                        root / "f2f-output",
+                        dataset="ua_detrac",
+                        split="dev_val",
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            static_output = run_suite_with_clean_git(load_suite_config(static_config_path))
+            f2f_output = run_suite_with_clean_git(load_suite_config(f2f_config_path))
+            static_contract = json.loads((static_output / "suite_summary.json").read_text(encoding="utf-8"))["decode_contract"]
+            f2f_contract = json.loads((f2f_output / "suite_summary.json").read_text(encoding="utf-8"))["decode_contract"]
+
+            self.assertEqual(static_contract["streaming_causal_reference"], "SSIM uses most_recently_selected_keyframe")
+            self.assertNotIn("streaming_causal_reference_update", static_contract)
+            self.assertEqual(f2f_contract["streaming_causal_reference"], "previous_source_frame")
+            self.assertEqual(f2f_contract["streaming_causal_reference_update"], "every_source_frame")
+
     def test_suite_is_deterministic_and_engine_keeps_only_policy_references(self) -> None:
         with self.assertRaisesRegex(ValueError, "whole-video policies"):
             SuiteDecisionEngine([PolicySpec("ssim", 0.5), PolicySpec("reducto_diffpeak", 0.3)])

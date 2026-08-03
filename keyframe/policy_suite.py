@@ -299,6 +299,17 @@ def _flush_and_close(handles: Iterable[Any]) -> None:
         handle.close()
 
 
+def _streaming_causal_decode_contract(policies: Iterable[PolicySpec]) -> dict[str, str]:
+    """Describe the sole streaming SSIM reference rule for suite provenance."""
+    specs = tuple(policies)
+    if specs and all(spec.family == "ssim_frame2frame" for spec in specs):
+        return {
+            "streaming_causal_reference": "previous_source_frame",
+            "streaming_causal_reference_update": "every_source_frame",
+        }
+    return {"streaming_causal_reference": "SSIM uses most_recently_selected_keyframe"}
+
+
 def _summary(
     config: SuiteConfig,
     stats: list[PolicyOutputStats],
@@ -349,7 +360,7 @@ def _summary(
             "geometry": "native source-image geometry; no resize or crop",
             "source_frame_order": "input JSONL order; each video is one contiguous frame_index-0 block",
             "policy_selection_scope": "per-policy; DiffPeak is whole_video and finalized after collecting each complete video",
-            "streaming_causal_reference": "SSIM uses most_recently_selected_keyframe",
+            **_streaming_causal_decode_contract(config.policies),
             "diffpeak_reference": "fixed_first_frame_per_video",
             "first_frame_selected": True,
         },
