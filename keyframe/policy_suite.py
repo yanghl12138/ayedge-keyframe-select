@@ -31,7 +31,9 @@ from .policy_runner import (
 
 SUITE_SCHEMA_VERSION = "aye-edge-keyframe-suite-v1"
 SUITE_CONFIG_SCHEMA_VERSION = "aye-edge-keyframe-suite-config-v1"
-VALIDATION_SUITE_DATASET_SPLITS = frozenset((("ua_detrac", "dev_val"), ("imagenet_vid", "val")))
+VALIDATION_SUITE_DATASET_SPLITS = frozenset(
+    (("ua_detrac", "dev_val"), ("ua_detrac", "test"), ("imagenet_vid", "val"))
+)
 TRAINING_CALIBRATION_SUITE_DATASET_SPLITS = frozenset(
     (("ua_detrac", "dev_train"), ("imagenet_vid", "train"))
 )

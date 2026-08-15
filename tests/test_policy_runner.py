@@ -608,13 +608,25 @@ class PolicySuiteTest(unittest.TestCase):
             root = Path(temporary_directory)
             manifest_path, image_root = write_ua_fixture(root)
             config_path = root / "suite.json"
-            for dataset, split in (("ua_detrac", "dev_val"), ("imagenet_vid", "val")):
+            for dataset, split in (("ua_detrac", "dev_val"), ("ua_detrac", "test"), ("imagenet_vid", "val")):
                 config_path.write_text(
                     json.dumps(frozen_suite_config(manifest_path, image_root, root / "output", dataset=dataset, split=split)),
                     encoding="utf-8",
                 )
                 loaded = load_suite_config(config_path)
                 self.assertEqual((loaded.dataset, loaded.split), (dataset, split))
+                self.assertEqual(tuple(spec.policy_id for spec in loaded.policies), FROZEN_POLICY_IDS)
+
+            rejected_validation = frozen_suite_config(
+                manifest_path,
+                image_root,
+                root / "rejected-validation-output",
+                dataset="ua_detrac",
+                split="official_train",
+            )
+            config_path.write_text(json.dumps(rejected_validation), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not allowed"):
+                load_suite_config(config_path)
 
             calibration_config = frozen_suite_config(
                 manifest_path,
